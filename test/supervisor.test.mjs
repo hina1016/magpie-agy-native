@@ -176,10 +176,16 @@ test('on Windows the row switched on sets CLOUD_CODE_URL in the user’s environ
   await new Promise(r => setTimeout(r, 600))
   assert.deepEqual(volatile.writes, [url], 'written once, not at every check')
 
+  // taken out by something else while the endpoint answers (an endpoint that went just
+  // as its successor started): written back at the next check
+  volatile.value = ''
+  await waitFor(() => volatile.value === url)
+  assert.deepEqual(volatile.writes, [url, url])
+
   fs.writeFileSync(state, '{}')
   await supervisor.ensure()
   assert.equal(volatile.value, '')
-  assert.deepEqual(volatile.writes, [url, ''])
+  assert.deepEqual(volatile.writes, [url, url, ''])
   assert.ok(logs.some(line => line.includes('taken out of HKCU\\Volatile Environment')), logs.join('\n'))
 
   // a value that isn't the plugin's is left alone

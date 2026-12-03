@@ -58,7 +58,7 @@ esac
 
 Windows 上的 App 不读任何 shell 配置（它的读取函数在 win32 上直接返回空环境），语言服务拿到的是 App 自己启动时的环境，也就是 Explorer 根据注册表建出来的环境。所以 Windows 上插件把 `CLOUD_CODE_URL` 写进当前用户的 `HKCU\Volatile Environment`（0.1.12 起，`lib/winenv.mjs`）：
 
-- **只在本插件的端点在线时设置**：看护进程每次检查都问一下端口，回复表明是本插件才写入；这一行关掉、`shell` 设为 `off`、端口上换成了别的程序时立即删掉。端口只是空了（交接时会空出几十毫秒）就再等一次检查，第二次还空才删。端点自己停下时（交接给后继者除外）也会删掉指向自己端口的值。
+- **只在本插件的端点在线时设置**：看护进程每次检查都问一下端口，回复表明是本插件才写入；这一行关掉、`shell` 设为 `off`、端口上换成了别的程序时立即删掉。端口只是空了（交接时会空出几十毫秒）就再等一次检查，第二次还空才删。端点自己停下时（交接给后继者除外）也会删掉指向自己端口的值。看护进程每次检查都重新读一遍这个值（0.1.14 起；`reg.exe`，几毫秒），所以一个旧端点在后继者已经上线后才删掉它，下一次检查就会写回。
 - **易失键**：Windows 在用户注销时清空这个键，所以重启之后不会残留，不管之前发生了什么。`HKCU\Environment`（`setx` 写的地方）不动。
 - **通知**：写入后用 PowerShell 广播 `WM_SETTINGCHANGE "Environment"`，和 `setx` 一样。.NET 改用户变量后都会广播，所以脚本删一个不存在的用户变量来触发它。
 - **之后启动的程序才看得到**：Explorer 启动的程序（开始菜单、任务栏）和 Windows Terminal 的新标签页会拿到，已经在运行的不会。`shell: "app"` 在 Windows 上和 `all` 一样，没法只对 App 生效。
@@ -248,7 +248,8 @@ Antigravity 的 Orchestrator 不会另起并行的子代理，而是在同一个
   - 看护进程每次检查端点时，健康检查带上 `x-agy-native-supervisor` 头，端点记下时间。端点自己的配置块里的 curl 不带这个头，不算数。
   - 端点每分钟看一次：超过 2 分钟没收到看护进程的检查（magpie 已退出，或插件宿主没在运行），并且 30 分钟没有任何新请求、手上也没有进行中的请求（Antigravity 开着时，语言服务每隔几分钟就会请求一次，所以这说明 Antigravity 也关了），端点就删掉指向自己端口的配置块（Windows 上是环境变量），然后退出。之后启动的 Antigravity 直连 Google。
   - magpie 再启动时，看护进程照常拉起端点、写回配置块或环境变量，然后重启 Antigravity 即可。
-  - `AGY_NATIVE_GONE_MS`、`AGY_NATIVE_RETIRE_MS` 可以改这两个时长，供测试用。
+  - 睡眠的时间不算（0.1.14 起）：电脑睡眠时所有进程都停了，看护进程的检查也停了，钟却照走，所以醒来后的第一次检查会看到 magpie 「消失」了整段睡眠时间，端点就会在 magpie 还在时退出。Windows 真机上见过：醒来后先记下 "magpie gone for 218 min" 并退出，几秒后又删掉环境变量，而此时看护进程已经拉起了新端点。现在一次检查比预定晚了 30 秒以上，就当作刚醒来，「magpie 不在」和「空闲」都从醒来那一刻重新计时。
+  - `AGY_NATIVE_GONE_MS`、`AGY_NATIVE_RETIRE_MS` 可以改这两个时长，`AGY_NATIVE_SLEEP_MS` 改「晚多久算睡眠」，供测试用。
 - **端点自己删配置块**（0.1.11 起）：端点每分钟看一次这一行。连续两次看到它关着，或者因此退出时，就把指向自己端口的配置块从各个 shell 配置文件里删掉，Windows 上还会删掉指向自己端口的环境变量。平时看护进程在这一行关掉时就删了，这里是兜底：`magpie plugin remove` 先关掉这一行、再删插件，如果插件宿主在看护进程动手前重启，就只剩端点能删。端点只删指向自己端口的块，所以另一个端口上的测试端点不会动真实的配置。
 - **热加载**：magpie 会热加载本地文件夹插件。只改代码时，宿主会重新加载看护进程，但端点不会重启；版本号变了才会换端点。所以修改端点代码后，要提升 `package.json` 里的版本号。
 
@@ -276,7 +277,7 @@ npm test                                         # node --test
 AGY_NATIVE_ECHO=1 node daemon.mjs                # 手动运行端点，日志同时输出到终端
 ```
 
-- `AGY_NATIVE_STATE`、`AGY_NATIVE_DATA`、`AGY_NATIVE_PORT` 可以把端点的文件和端口改到别处；`AGY_NATIVE_CHECK_MS` 缩短端点检查这一行开关的间隔（默认 1 分钟），`AGY_NATIVE_GONE_MS`、`AGY_NATIVE_RETIRE_MS` 缩短 magpie 不在时端点退出前等的时间（默认 2 分钟和 30 分钟），供测试用。手动运行的端点没有看护进程检查它，空闲 30 分钟后也会退出。
+- `AGY_NATIVE_STATE`、`AGY_NATIVE_DATA`、`AGY_NATIVE_PORT` 可以把端点的文件和端口改到别处；`AGY_NATIVE_CHECK_MS` 缩短端点检查这一行开关的间隔（默认 1 分钟），`AGY_NATIVE_GONE_MS`、`AGY_NATIVE_RETIRE_MS` 缩短 magpie 不在时端点退出前等的时间（默认 2 分钟和 30 分钟），`AGY_NATIVE_SLEEP_MS` 是检查晚到多久算电脑睡过（默认 30 秒），供测试用。手动运行的端点没有看护进程检查它，空闲 30 分钟后也会退出。
 - 测试里用本地起的假 Google 和假 magpie 跑完整链路，不连外网。
 - GitHub Actions（`.github/workflows/platforms.yml`）在 ubuntu、windows、macos 上，用 node 和 magpie 用的 Bun 1.4.5 各跑一遍同一套测试（Ubuntu 上装 zsh 和 fish，让每种代码段都真正跑一遍），并检查交接依赖的两件事：端口被占时第二个进程拿到 `EADDRINUSE`、端点在启动它的进程退出后还活着（`test/platform/`）；Windows 上再跑 `windows-env.ps1`。这些检查不涉及 Antigravity 和 magpie 本身。Windows 11 真机上验收了整条链路（Antigravity App 2.37.0、magpie 0.1.5356）：语言服务拿到 `CLOUD_CODE_URL`，目录里加上了 magpie 的条目，Google 和 magpie 的回合都有回复。Linux 上只在服务器（容器里的 magpie）上配合 magpie 跑过插件这一侧，配合 Antigravity 的生成还没验收。
 - 对着真实的语言服务验收时，在另一个端口起一个测试端点，再用 `CLOUD_CODE_URL=http://127.0.0.1:<端口> agy models` 看目录。agy 现在把登录信息存在钥匙串里，而钥匙串的查找路径跟着 `HOME` 走，所以不能换一个临时 `HOME` 来隔离 agy。

@@ -125,3 +125,57 @@ test('with magpie gone and nothing using it, the endpoint takes its block out an
   assert.equal(fs.readFileSync(zshrc, 'utf8'), '# mine\n')
   assert.match(fs.readFileSync(path.join(data, 'daemon.log'), 'utf8'), /stopping: magpie gone for \d+ min, and nothing used the endpoint for \d+ min/)
 })
+
+// A computer that sleeps stops every process while the clock goes on. SIGSTOP and
+// SIGCONT do the same to the endpoint alone (not on Windows, which has no such signals).
+test('time asleep counts neither as magpie gone nor as idle: after a wake the endpoint waits for magpie’s next check', { timeout: 30000, skip: process.platform === 'win32' && 'no SIGSTOP on Windows' }, async t => {
+  const home = tempDir('agy-native-daemon-')
+  const data = path.join(home, 'data')
+  const state = path.join(home, 'agy-native.json')
+  fs.mkdirSync(data)
+  fs.writeFileSync(state, JSON.stringify({ enabled: true, gatewayUrl: 'http://127.0.0.1:9', gatewayKey: 'k', models: [] }))
+  const port = await freePort()
+  fs.writeFileSync(path.join(data, 'options.json'), JSON.stringify({ port, upstream: 'http://127.0.0.1:9' }))
+  const zshrc = path.join(home, '.zshrc')
+  fs.writeFileSync(zshrc, withBlock('# mine\n', blockFor('sh', port)))
+
+  const env = {
+    PATH: process.env.PATH, HOME: home, USERPROFILE: home, AGY_NATIVE_STATE: state, AGY_NATIVE_DATA: data,
+    AGY_NATIVE_CHECK_MS: '100', AGY_NATIVE_GONE_MS: '300', AGY_NATIVE_RETIRE_MS: '300', AGY_NATIVE_SLEEP_MS: '400',
+  }
+  const child = spawn(process.execPath, [DAEMON], { env, stdio: 'ignore' })
+  t.after(() => {
+    child.kill('SIGCONT')
+    child.kill()
+  })
+  let gone = false
+  const exited = new Promise(resolve => child.on('exit', code => resolve((gone = true) && code)))
+  const ask = (pathname, headers = {}) => request(`http://127.0.0.1:${port}${pathname}`, { headers }).catch(() => undefined)
+  const health = () => ask('/__agy-native/health').then(r => r?.json())
+  const magpieChecks = async ms => {
+    for (const end = Date.now() + ms; Date.now() < end && !gone;) {
+      await ask('/__agy-native/health', { 'x-agy-native-supervisor': '1' })
+      await new Promise(r => setTimeout(r, 100))
+    }
+  }
+  await waitFor(health)
+  await magpieChecks(500)
+
+  // asleep for longer than magpie may be gone and the endpoint idle
+  child.kill('SIGSTOP')
+  await new Promise(r => setTimeout(r, 1500))
+  child.kill('SIGCONT')
+  await magpieChecks(1000)
+  assert.equal(gone, false, 'still there after the wake')
+  assert.equal((await health())?.pid, child.pid)
+  assert.match(fs.readFileSync(zshrc, 'utf8'), /CLOUD_CODE_URL/, 'its block stays')
+  const log = () => fs.readFileSync(path.join(data, 'daemon.log'), 'utf8')
+  assert.match(log(), /the computer slept for about \d+ min: that time counts neither as magpie gone nor as idle/)
+  assert.doesNotMatch(log(), /stopping/)
+
+  // magpie really gone after the wake: it goes as before
+  const code = await Promise.race([exited, new Promise(r => setTimeout(r, 5000, 'still running'))])
+  assert.equal(code, 0)
+  assert.equal(fs.readFileSync(zshrc, 'utf8'), '# mine\n')
+  assert.match(log(), /stopping: magpie gone for \d+ min, and nothing used the endpoint for \d+ min/)
+})

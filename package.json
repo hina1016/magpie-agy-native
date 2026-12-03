@@ -1,6 +1,6 @@
 {
   "name": "magpie-agy-native",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "description": "magpie plugin: magpie's models in Antigravity's own model list (desktop app and agy CLI), beside Google's, with Google's sign-in kept",
   "type": "module",
   "main": "./index.mjs",

@@ -3,7 +3,8 @@
 // and AGY_NATIVE_DATA move its files, AGY_NATIVE_PORT its port, AGY_NATIVE_ECHO=1
 // copies its log to stderr, and AGY_NATIVE_CHECK_MS shortens its minute between
 // checks of the row (for tests). AGY_NATIVE_GONE_MS and AGY_NATIVE_RETIRE_MS change how
-// long it waits before it goes once magpie has gone (below).
+// long it waits before it goes once magpie has gone, and AGY_NATIVE_SLEEP_MS how late
+// a check has to come to mean the computer slept (below).
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -23,6 +24,8 @@ const CHECK_MS = ms('AGY_NATIVE_CHECK_MS', 60 * 1000)
 const GONE_MS = ms('AGY_NATIVE_GONE_MS', 2 * 60 * 1000)
 // With magpie gone, the endpoint goes once nothing has used it for this long.
 const RETIRE_MS = ms('AGY_NATIVE_RETIRE_MS', 30 * 60 * 1000)
+// A check this much later than due: the computer slept (see the checks below).
+const SLEEP_MS = ms('AGY_NATIVE_SLEEP_MS', 30 * 1000)
 // How often a successor tries the port while the endpoint in place finishes.
 const RETRY_MS = 50
 const dir = dataDir()
@@ -194,12 +197,27 @@ const minutes = n => `${Math.round(n / 60000)} min`
 // Windows, the variable) out, so what starts next talks to Google directly. magpie
 // puts both back when it starts again. A request still in flight (a long generation)
 // keeps it.
+//
+// Time asleep counts neither as magpie gone nor as idle. A computer that sleeps stops
+// every process, magpie's checks with it, while the clock goes on; so the first check
+// after it wakes would find magpie silent for as long as it slept, and the endpoint
+// would go while magpie is still there (seen on Windows: "magpie gone for 218 min"
+// right after a wake, its variable taken out after magpie had started a new endpoint).
+// A check that comes far later than due marks a wake, and both start over from it.
 let offChecks = 0
+let lastCheck = Date.now()
+let woke = 0
 setInterval(() => {
-  const idle = Date.now() - Math.max(proxy.stats.lastRequest, proxy.stats.started)
+  const now = Date.now()
+  if (now - lastCheck > CHECK_MS + SLEEP_MS) {
+    woke = now
+    log('info', `the computer slept for about ${minutes(now - lastCheck - CHECK_MS)}: that time counts neither as magpie gone nor as idle`)
+  }
+  lastCheck = now
+  const idle = now - Math.max(proxy.stats.lastRequest, proxy.stats.started, woke)
   if (connected(readJSON(file, {}))) {
     offChecks = 0
-    const gone = Date.now() - proxy.stats.lastSupervisor
+    const gone = now - Math.max(proxy.stats.lastSupervisor, woke)
     if (!handingOver && proxy.inFlight === 0 && gone > GONE_MS && idle > RETIRE_MS) {
       // stop() takes the variable out on Windows
       takeOutOfProfiles('magpie gone, and the endpoint idle')
