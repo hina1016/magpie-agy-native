@@ -3,6 +3,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
@@ -22,7 +23,9 @@ const TARGETS = [
   ['win32', 'arm64'], ['win32', 'x64'],
 ]
 const root = fileURLToPath(new URL('../', import.meta.url))
-const cache = process.env.AGY_NATIVE_TOOLCACHE || path.join(root, '.cache', 'toolchain')
+// Kept per user, not per copy of the source: npm publish builds again in an export of
+// the release tag (prepack), which then finds the same toolchain instead of fetching it.
+const cache = process.env.AGY_NATIVE_TOOLCACHE || path.join(os.homedir(), '.cache', 'magpie-agy-native', 'toolchain')
 const hostOS = { darwin: 'darwin', linux: 'linux', win32: 'windows' }[process.platform]
 const hostArch = { arm64: 'arm64', x64: 'amd64' }[process.arch]
 const hostKey = `${hostOS}-${hostArch}`

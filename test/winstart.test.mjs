@@ -3,9 +3,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { quoteArg, startOutsideJob } from '../lib/winstart.mjs'
+import { tempDir } from './tempdir.mjs'
 
 test('arguments are quoted as the C runtime reads them back', () => {
   assert.equal(quoteArg('C:\\bun\\bun.exe'), 'C:\\bun\\bun.exe')
@@ -17,8 +17,7 @@ test('arguments are quoted as the C runtime reads them back', () => {
 })
 
 test('the process gets its command line, folder and environment, and its pid comes back', { skip: process.platform !== 'win32' && 'Windows only', timeout: 60000 }, async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy native start '))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const dir = tempDir('agy native start ')
   const out = path.join(dir, 'out.json')
   const script = path.join(dir, 'report it.mjs')
   fs.writeFileSync(script, `import fs from 'node:fs'

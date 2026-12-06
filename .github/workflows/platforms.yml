@@ -31,10 +31,10 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get install -y --no-install-recommends zsh fish
       - name: tests (node)
-        run: npm test
+        run: npm run test:node
       # as magpie runs the plugin: the supervisor, and the endpoint it starts
       - name: tests (bun)
-        run: bun test ./test/
+        run: npm run test:bun
       - name: one endpoint holds the port (node)
         run: node test/platform/listen-twice.mjs
       - name: one endpoint holds the port (bun)

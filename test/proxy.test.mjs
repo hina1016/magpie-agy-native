@@ -345,3 +345,32 @@ test('the catalogue and role lines are written when they change, not at every fe
     await quiet.close()
   }
 })
+
+// The log says which model each turn went to and how it went: never what was asked or
+// answered, nor the Google token or magpie's key (README, Privacy).
+test('no prompt, reply, Google token or gateway key reaches the log', async () => {
+  const lines = []
+  const logged = createProxy({
+    stateFile, dataDir: path.join(dir, 'data-private'), options: { upstream: googleUrl }, token: 'secret',
+    log: (level, message) => lines.push(`${level} ${message}`),
+  })
+  const { port } = await logged.listen(0)
+  try {
+    const prompt = 'PROMPT-7f3a9c'
+    const ask = (pathname, body) => request(`http://127.0.0.1:${port}${pathname}`, {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer GOOGLE-TOKEN-5e1d' }, body: JSON.stringify(body),
+    }).then(r => r.text())
+    for (const model of [`${ID_PREFIX}acme-gpt-6.2-sol-high`, `${ID_PREFIX}acme-broken-model`, 'gemini-4-neon-high']) {
+      await ask('/v1internal:streamGenerateContent?alt=sse', envelope(model, { contents: [{ role: 'user', parts: [{ text: prompt }] }] }))
+    }
+    await ask('/v1internal:fetchAvailableModels', {})
+    await ask('/v1internal:listExperiments', {})
+    const log = lines.join('\n')
+    assert.match(log, /→ acme\/gpt-6\.2-sol @high/, 'the model a turn went to is logged')
+    for (const secret of [prompt, 'GOOGLE-TOKEN-5e1d', 'agent-key', 'REAL-SIG', 'view_file']) {
+      assert.ok(!log.includes(secret), `${secret} in the log:\n${log}`)
+    }
+  } finally {
+    await logged.close()
+  }
+})

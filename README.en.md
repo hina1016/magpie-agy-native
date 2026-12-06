@@ -73,8 +73,6 @@ Set them with `magpie plugin options magpie-agy-native '{…}'`, or with Options
 | `proxy` | empty | HTTP proxy for the connection to Google; when empty, `HTTPS_PROXY` is used. |
 | `apiProvider` | `API_PROVIDER_OPENAI_RESPONSES_VERTEX` | The apiProvider the added entries declare. A Google one brings the 256K cap back. |
 
-How it works, in detail: [docs/DESIGN.md](docs/DESIGN.md) (in Chinese).
-
 ## Things to know
 
 - **Platforms**: the whole path has been tested on macOS (Apple Silicon) and Windows 11. On Windows, Antigravity App 2.37.0 listed magpie's models, and both Google turns and magpie turns worked. On Linux only the plugin's side has run, with magpie on a server: the endpoint, the shell block, and requests passed on to magpie all work. It hasn't been used with Antigravity there yet. On all three, GitHub Actions runs all the tests under node and under the Bun magpie uses. It also checks what the plugin relies on from the system: one endpoint per port, an endpoint that outlives magpie's plugin host, and on Windows a volatile user variable reaching programs started afterwards. WSL hasn't been tried. Issues are welcome.

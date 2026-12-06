@@ -4,7 +4,7 @@
   "description": "magpie plugin: magpie's models in Antigravity's own model list (desktop app and agy CLI), beside Google's, with Google's sign-in kept",
   "type": "module",
   "main": "./index.mjs",
-  "files": ["index.mjs", "agent.js", "daemon.mjs", "icon.svg", "lib/", "native/", "docs/", "README.md", "README.en.md", "NOTICE.md", "LICENSE"],
+  "files": ["index.mjs", "agent.js", "daemon.mjs", "icon.svg", "lib/", "native/", "README.md", "README.en.md", "NOTICE.md", "LICENSE"],
   "keywords": [
     "magpie",
     "magpie-agent",
@@ -26,7 +26,9 @@
     "undici": "^7.24.0"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test test/*.test.mjs && node scripts/bun-test.mjs",
+    "test:node": "node --test test/*.test.mjs",
+    "test:bun": "node scripts/bun-test.mjs",
     "build:native": "node scripts/build-native.mjs",
     "prepack": "node scripts/build-native.mjs"
   },

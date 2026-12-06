@@ -103,6 +103,20 @@ test("injectCatalogue adds magpie entries after Google's and leaves Google's as 
   assert.deepEqual(catalogue.agentModelSorts[1].groups[1], { modelIds: ['x'] })
 })
 
+// The declared output is also each turn's output limit, and the language server compacts
+// at maxTokens − max(maxOutputTokens, 40000). A model whose output equals its window
+// (grok-4.7, 500K/500K) declares half of it, leaving the other half to the conversation.
+// A fixed 64K cap was proposed for this repo and declined (2026-11-30).
+test('an entry declares the model’s own output, at most half its window', () => {
+  const families = groupsFor([
+    { id: 'acme/grok-4.7', name: 'Grok 4.7', context: 500000, output: 500000, efforts: [] },
+    { id: 'acme/short', name: 'Short', context: 400000, output: 32000, efforts: [] },
+  ])
+  const { catalogue } = injectCatalogue({ models: {} }, families, pool())
+  assert.equal(catalogue.models['magpie-acme-grok-4.7'].maxOutputTokens, 250000)
+  assert.equal(catalogue.models['magpie-acme-short'].maxOutputTokens, 32000)
+})
+
 test("magpie's entries take placeholder enums Google doesn't use, one each", () => {
   const { catalogue } = injectCatalogue(googleCatalogue(), groupsFor(MODELS), pool())
   const numbers = Object.values(catalogue.models).filter(e => e.tagTitle === 'magpie').map(numberOf)
