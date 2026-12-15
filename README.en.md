@@ -108,6 +108,10 @@ Set them with `magpie plugin options magpie-agy-native '{…}'`, or with Options
 
 **Requests for Google's models** pass the local endpoint to Google with their bodies unchanged (for how the connection differs, see the account risk under [Things to know](#things-to-know)); the endpoint doesn't log their content.
 
+From 0.1.15, while the row is on, the plugin reports usage when `generateContent` or `streamGenerateContent` returns `usageMetadata`. In magpie's Usage page, filter by `agy-native` and `reported` to see these calls. Magpie estimates the cost from its own prices and leaves the gateway key's budget untouched. Missing usage is skipped. A failed report only writes a warning and never repeats the generation.
+
+The report includes the time, duration, HTTP status, model, reasoning level, request type, token counts and a request ID for deduplication (a SHA-256 hash of the request body if the ID is missing). The prompt, reply and Google token stay out of it. If the reporting endpoint rejects `kind` or `wire`, the plugin omits the rejected field and uses `req` in place of `wire` for the original model ID. When `kind` is unavailable, `daemon.log` still shows the request type.
+
 **What still goes to Google**: both of these come from Antigravity itself, not from this plugin.
 
 - When you switch back to a Google model in a conversation, the whole history goes to Google, magpie's turns included.

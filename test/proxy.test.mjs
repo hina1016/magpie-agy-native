@@ -36,9 +36,30 @@ const MODELS = [
 
 const google = []
 const magpie = []
+const reports = []
+const logs = []
+const googleReply = JSON.stringify({
+  response: {
+    candidates: [{ content: { parts: [{ text: 'PRIVATE-REPLY' }] } }],
+    usageMetadata: { promptTokenCount: 12, cachedContentTokenCount: 4, candidatesTokenCount: 3, thoughtsTokenCount: 2, totalTokenCount: 17 },
+  },
+})
+const googleStream = [
+  'data: {"response":{"usageMetadata":{"promptTokenCount":12,"cachedContentTokenCount":4,"candidatesTokenCount":1}}}\r\n\r\n',
+  'data: {"response":{"candidates":[{"content":{"parts":[{"text":"你好"}]}}]}}\n\n',
+  'data: {"usageMetadata":broken}\n\n',
+  'data: {"response":{"usageMetadata":{"candidatesTokenCount":5,"thoughtsTokenCount":2,"totalTokenCount":17}}}\r\n\r\n',
+  'data: [DONE]\r\n\r\n',
+].join('')
 let googleServer, magpieServer, proxy, base, dir, stateFile, magpieUrl, googleUrl
+let failReport
 
 const listen = server => new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)))
+async function waitFor(check) {
+  const until = Date.now() + 2000
+  while (!check() && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.ok(check(), 'expected the background usage report')
+}
 async function bodyOf(req) {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
@@ -86,8 +107,18 @@ before(async () => {
       res.end(zlib.gzipSync(JSON.stringify(EXPERIMENTS)))
       return
     }
+    if (req.url === '/v1internal:generateContent' || req.url === '/v1internal:fetchUserInfo') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(googleReply)
+      return
+    }
     if (req.url.startsWith('/v1internal:streamGenerateContent')) {
       res.writeHead(200, { 'content-type': 'text/event-stream' })
+      if (JSON.parse(body).model === 'gemini-4-carbon-low') {
+        res.write(googleStream.slice(0, 32))
+        res.end(googleStream.slice(32))
+        return
+      }
       res.end('data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"from google"}]}}]}}\r\n\r\n')
       return
     }
@@ -96,7 +127,28 @@ before(async () => {
   })
   magpieServer = http.createServer(async (req, res) => {
     const body = await bodyOf(req)
-    magpie.push({ path: req.url, headers: req.headers, body: JSON.parse(body || '{}') })
+    const entry = { method: req.method, path: req.url, headers: req.headers, body: JSON.parse(body || '{}') }
+    if (req.url === '/v1/magpie/usage/requests') {
+      reports.push(entry)
+      if (entry.body.rid === 'failure') {
+        failReport = () => {
+          res.writeHead(503)
+          res.end('PRIVATE-GATEWAY-ERROR')
+        }
+        return
+      }
+      if (entry.body.rid?.startsWith('strict/')) {
+        const param = ['kind', 'wire'].find(field => field in entry.body)
+        if (param) {
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: { index: 0, param, type: 'invalid_request_error' } }))
+          return
+        }
+      }
+      res.end('{"accepted":1,"skipped":0}')
+      return
+    }
+    magpie.push(entry)
     if (req.url.includes('broken-model')) {
       res.writeHead(429, { 'content-type': 'application/json' })
       res.end('{"error":{"code":429,"message":"every account is used up"}}')
@@ -119,7 +171,10 @@ before(async () => {
   dir = tempDir('agy-native-proxy-')
   stateFile = path.join(dir, 'agy-native.json')
   writeState({ enabled: true, gatewayUrl: magpieUrl, gatewayKey: 'agent-key', models: MODELS })
-  proxy = createProxy({ stateFile, dataDir: path.join(dir, 'data'), options: { upstream: `http://127.0.0.1:${googlePort}` }, token: 'secret' })
+  proxy = createProxy({
+    stateFile, dataDir: path.join(dir, 'data'), options: { upstream: googleUrl }, token: 'secret',
+    log: (level, message) => logs.push(`${level} ${message}`),
+  })
   const address = await proxy.listen(0)
   base = `http://127.0.0.1:${address.port}`
 })
@@ -255,6 +310,109 @@ test('other Cloud Code calls pass through', async () => {
   assert.equal(health.name, 'magpie-agy-native')
   assert.equal(health.connected, true)
   assert.equal(health.models, 3)
+})
+
+test('Google generation reaches Usage for a custom agent', async () => {
+  const response = await post('/v1internal:generateContent', {
+    ...envelope('gemini-4-carbon-high'), requestType: 'custom_agent', requestId: 'custom/1',
+  })
+  assert.equal(response.status, 200)
+  assert.equal(await response.text(), googleReply)
+  await waitFor(() => reports.some(entry => entry.body.rid === 'custom/1'))
+  const entries = reports.filter(entry => entry.body.rid === 'custom/1')
+  assert.equal(entries.length, 1)
+  const [{ method, headers, body }] = entries
+  assert.equal(method, 'POST')
+  assert.equal(headers.authorization, 'Bearer agent-key')
+  assert.equal(headers['content-type'], 'application/json')
+  assert.equal(headers['sec-fetch-mode'], undefined)
+  assert.equal(headers['x-magpie-session'], undefined)
+  assert.equal(new Date(body.t).toISOString(), body.t)
+  assert.ok(Number.isInteger(body.ms) && body.ms >= 0)
+  assert.deepEqual(body, {
+    t: body.t, ms: body.ms, status: 200, rid: 'custom/1', agent: 'agy-native', kind: 'custom_agent',
+    provider: 'google', model: 'gemini-4-carbon', effort: 'high', wire: 'gemini-4-carbon-high',
+    in: 8, cache_read: 4, out: 5, reasoning: 2,
+  })
+})
+
+test('a Google stream reports one cumulative count, including thoughts just once', async () => {
+  const response = await post('/v1internal:streamGenerateContent?alt=sse', {
+    ...envelope('gemini-4-carbon-low'), requestType: 'web_search', requestId: 'search/1',
+  })
+  assert.equal(await response.text(), googleStream)
+  const matches = () => reports.filter(entry => entry.body.rid === 'search/1')
+  await waitFor(() => matches().length)
+  assert.equal(matches().length, 1)
+  const { body } = matches()[0]
+  assert.equal(body.kind, 'web_search')
+  assert.equal(body.effort, 'low')
+  assert.deepEqual([body.in, body.cache_read, body.out, body.reasoning], [8, 4, 5, 2])
+})
+
+test('a checkpoint without a request id has a stable rid and keeps a model without a level', async () => {
+  const start = reports.length
+  const checkpoint = { ...envelope('gemini-3-flash'), requestType: 'checkpoint', requestId: undefined }
+  for (const value of [checkpoint, checkpoint, { ...checkpoint, request: { contents: [] } }]) {
+    const count = reports.length
+    await post('/v1internal:generateContent', value)
+    await waitFor(() => reports.length > count)
+  }
+  const [first, repeated, other] = reports.slice(start).map(entry => entry.body)
+  assert.equal(first.kind, 'checkpoint')
+  assert.equal(first.model, 'gemini-3-flash')
+  assert.equal(first.effort, undefined)
+  assert.ok(first.rid)
+  assert.equal(first.rid, repeated.rid)
+  assert.notEqual(first.rid, other.rid)
+})
+
+test('no reporting for gateway models, other RPCs, missing usage or a disabled row', async () => {
+  const start = reports.length
+  await post('/v1internal:generateContent', envelope('magpie-deepseek-v4-pro'))
+  await post('/v1internal:streamGenerateContent?alt=sse', envelope('magpie-acme-gpt-6.2-sol-high'))
+  await post('/v1internal:fetchUserInfo', envelope('gemini-4-carbon-high'))
+  await post('/v1internal:streamGenerateContent?alt=sse', envelope('gemini-4-neon-high'))
+  writeState({ enabled: false, gatewayUrl: magpieUrl, gatewayKey: 'agent-key', models: MODELS })
+  try {
+    assert.equal(await (await post('/v1internal:generateContent', envelope('gemini-4-carbon-high'))).text(), googleReply)
+  } finally {
+    writeState({ enabled: true, gatewayUrl: magpieUrl, gatewayKey: 'agent-key', models: MODELS })
+  }
+  await post('/v1internal:generateContent', { ...envelope('gemini-4-carbon-high'), requestId: 'control' })
+  await waitFor(() => reports.some(entry => entry.body.rid === 'control'))
+  assert.deepEqual(reports.slice(start).map(entry => entry.body.rid), ['control'])
+})
+
+test('Google finishes before the usage post and a failure only logs its status', async () => {
+  const response = await post('/v1internal:generateContent', { ...envelope('gemini-4-carbon-high'), requestId: 'failure' })
+  assert.equal(await response.text(), googleReply)
+  await waitFor(() => failReport)
+  failReport()
+  await waitFor(() => logs.some(line => /warn .*usage.*503/.test(line)))
+  assert.doesNotMatch(logs.join('\n'), /PRIVATE-|GOOGLE-TOKEN|agent-key/)
+  assert.equal(reports.filter(entry => entry.body.rid === 'failure').length, 1)
+})
+
+test('a strict Magpie gateway gets the same rid with the original model in req and remembers rejected fields', async () => {
+  const start = reports.length
+  for (const rid of ['strict/1', 'strict/2']) {
+    await post('/v1internal:generateContent', { ...envelope('gemini-4-carbon-high'), requestId: rid })
+    await waitFor(() => reports.some(entry => entry.body.rid === rid && entry.body.req && !entry.body.kind && !entry.body.wire))
+  }
+  const rows = reports.slice(start).map(entry => entry.body)
+  assert.equal(rows[0].kind, 'agent')
+  assert.equal(rows[0].wire, 'gemini-4-carbon-high')
+  assert.equal(rows.filter(row => row.rid === 'strict/2').length, 1)
+  const accepted = rows.filter(row => !row.kind && !row.wire)
+  assert.deepEqual(accepted.map(row => row.rid), ['strict/1', 'strict/2'])
+  for (const row of accepted) {
+    assert.equal(row.req, 'gemini-4-carbon-high')
+    assert.equal(row.model, 'gemini-4-carbon')
+    assert.equal(row.effort, 'high')
+    assert.equal(row.out, 5)
+    assert.ok(!('cost' in row))
+  }
 })
 
 test('an entry magpie no longer offers is refused, not sent to Google', async () => {
