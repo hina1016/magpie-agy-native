@@ -79,8 +79,13 @@ test('with magpie gone and nothing using it, the endpoint takes its block out an
   const state = path.join(home, 'agy-native.json')
   fs.mkdirSync(data)
   fs.writeFileSync(state, JSON.stringify({ enabled: true, gatewayUrl: 'http://127.0.0.1:9', gatewayKey: 'k', models: [] }))
-  // Google: answers at once, or, for a long generation, after 1.5 seconds
-  const google = http.createServer((req, res) => setTimeout(() => res.end('{}'), req.url.includes('Generate') ? 1500 : 0))
+  // Hold the generation open until the in-flight check is complete. Once the
+  // reply ends, the next idle check is free to retire the endpoint immediately.
+  let generation
+  const google = http.createServer((req, res) => {
+    if (req.url.includes('Generate')) generation = res
+    else res.end('{}')
+  })
   await new Promise(resolve => google.listen(0, '127.0.0.1', resolve))
   t.after(() => google.close())
   const port = await freePort()
@@ -113,12 +118,20 @@ test('with magpie gone and nothing using it, the endpoint takes its block out an
   await keep(1000, '/v1internal:loadCodeAssist')
   assert.equal((await health())?.pid, child.pid, 'requests keep it')
   // and a request in flight for longer than it waits
-  const long = await request(`http://127.0.0.1:${port}/v1internal:streamGenerateContent?alt=sse`, {
+  const long = request(`http://127.0.0.1:${port}/v1internal:streamGenerateContent?alt=sse`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gemini-3-flash', request: { contents: [] } }),
   })
-  assert.equal(long?.status, 200)
-  assert.equal((await health())?.pid, child.pid, 'a request in flight keeps it')
-  assert.match(fs.readFileSync(zshrc, 'utf8'), /CLOUD_CODE_URL/)
+  try {
+    await Promise.race([waitFor(() => generation), long.then(() => assert.fail('generation ended early'))])
+    await new Promise(r => setTimeout(r, 600)) // two retirement windows
+    const active = await health()
+    assert.equal(active?.pid, child.pid, 'a request in flight keeps it')
+    assert.equal(active.inFlight, 1)
+    assert.match(fs.readFileSync(zshrc, 'utf8'), /CLOUD_CODE_URL/)
+  } finally {
+    generation?.end('{}')
+  }
+  assert.equal((await long).status, 200)
 
   // nothing but the shell block's own checks, which don't count
   const watching = keep(3000, '/__agy-native/health')
