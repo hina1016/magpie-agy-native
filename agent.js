@@ -3,9 +3,9 @@
 // models to the model list Antigravity shows. The row is a switch: models are
 // picked in Antigravity's own picker, where magpie's come after Google's.
 //
-// Switching it on writes magpie's gateway, this row's key and the models magpie
-// offers it into the file below; the plugin's endpoint (index.mjs, daemon.mjs) reads
-// it. Switching it off takes them out again.
+// Switching it on writes magpie's gateway and the models magpie offers into the
+// file below. A gateway outside loopback also needs a key. Switching off the row
+// restores the file through magpie.
 //
 // This file runs in magpie's own JavaScript engine: no Node APIs, no imports.
 
@@ -26,11 +26,60 @@ export const agent = {
     "重启 Antigravity（agy 请新开终端）后，magpie 的模型会出现在它自带的模型列表里，排在 Google 模型之后；请先关掉内置的 Antigravity 那一行。",
 }
 
+// magpie supplies an HTTP(S) origin. Its JS engine has no URL constructor, so
+// accept only plain host names and IP literals, with no userinfo or URL suffix.
+// Reject ambiguous numeric spellings that different URL parsers may rewrite.
+function gatewayScope(url) {
+  if (typeof url !== "string" || url.length > 268) return // https:// + DNS name + :port + /
+  const parts = /^https?:\/\/(\[[a-fA-F0-9:]+\]|[a-zA-Z0-9.-]+)(?::([1-9][0-9]{0,4}))?\/?$/.exec(url)
+  if (!parts || Number(parts[2]) > 65535) return
+  const host = parts[1].toLowerCase()
+  if (host === "localhost") return "local"
+  if (host[0] === "[") {
+    const sides = host.slice(1, -1).split("::")
+    if (sides.length > 2) return
+    const left = sides[0] ? sides[0].split(":") : []
+    const right = sides[1] ? sides[1].split(":") : []
+    if (sides.length === 1 ? left.length !== 8 : left.length + right.length >= 8) return
+    while (left.length + right.length < 8) left.push("0")
+    const words = left.concat(right)
+    if (!words.every(w => /^[0-9a-f]{1,4}$/.test(w))) return
+    const ip = words.map(w => parseInt(w, 16))
+    if (ip.every(n => n === 0)) return
+    if (ip.slice(0, 7).every(n => n === 0) && ip[7] === 1) return "local"
+    // IPv4-mapped IPv6 addresses follow the same rules as their IPv4 form.
+    if (ip.slice(0, 5).every(n => n === 0) && ip[5] === 0xffff) {
+      if (!ip[6] && !ip[7]) return
+      if ((ip[6] >> 8) === 127) return "local"
+    }
+    return "remote"
+  }
+  const labels = host.split(".")
+  if (/^[0-9.]+$/.test(host)) {
+    if (labels.length !== 4 || !labels.every(n => /^(0|[1-9][0-9]{0,2})$/.test(n) && Number(n) <= 255)) return
+    if (host === "0.0.0.0") return
+    return labels[0] === "127" ? "local" : "remote"
+  }
+  if (host.length > 253 || !/^[a-z]/.test(labels[labels.length - 1])) return
+  if (labels.every(s => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(s))) return "remote"
+}
+
+// Shared with the endpoint so an old local state file also leaves the key unused.
+export function gatewayConfig(url, readKey) {
+  const scope = gatewayScope(url)
+  if (scope === "local") return { gatewayUrl: url }
+  if (scope === "remote") {
+    const key = readKey()
+    if (typeof key === "string" && /^[!-~]+$/.test(key)) return { gatewayUrl: url, gatewayKey: key }
+  }
+}
+
 export function connect({ gateway, models }) {
+  const target = gatewayConfig(gateway && gateway.url, () => gateway.key)
+  if (!target) throw new Error("Invalid magpie gateway address or missing key for a non-loopback gateway")
   return {
     enabled: true,
-    gatewayUrl: gateway.url,
-    gatewayKey: gateway.key,
+    ...target,
     models: (models || []).map((m) => ({
       id: m.id,
       name: m.name,

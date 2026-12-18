@@ -67,6 +67,146 @@ test('groupsFor gives colliding models distinct, stable ids', () => {
   assert.equal(slugOf('Acme/GPT 6.2_Sol'), 'acme-gpt-6.2-sol')
 })
 
+test('changing model filters never transfers an id or its saved number to a colliding ref', () => {
+  const file = path.join(tmp(), 'placeholders.json')
+  const original = { id: 'acme/model_a', name: 'Display name only' }
+  const other = { id: 'acme/model-a' }
+  const id = 'magpie-acme-model-a'
+  // Before the plugin recorded id owners, the file held only the entry numbers.
+  fs.writeFileSync(file, JSON.stringify({ v: 1, bindings: { [id]: { n: 1378, seen: '2026-11-29' } } }))
+  const load = models => {
+    const p = new PlaceholderPool(file)
+    const groups = groupsFor(models, p)
+    return { groups, ...injectCatalogue(googleCatalogue(), groups, p) }
+  }
+  const first = load([original])
+  assert.equal(numberOf(first.catalogue.models[id]), 1378)
+  const swapped = load([other])
+  const [second] = swapped.added
+  assert.notEqual(second, id)
+  assert.notEqual(numberOf(swapped.catalogue.models[second]), 1378)
+  assert.equal(resolveVariant(id, swapped.groups), undefined, 'the old choice is unavailable while hidden')
+  for (const models of [[other, original], [original, other]]) {
+    const back = load(models)
+    assert.equal(resolveVariant(id, back.groups).ref, original.id)
+    assert.equal(resolveVariant(second, back.groups).ref, other.id)
+    assert.equal(numberOf(back.catalogue.models[id]), 1378)
+    assert.equal(back.catalogue.models[second].model, swapped.catalogue.models[second].model)
+  }
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /acme\/model|Display name only/)
+})
+
+test('a model named like a reasoning variant cannot take its id, in either order', () => {
+  const model = { id: 'acme/solver-high' }
+  const family = { id: 'acme/solver', efforts: ['low', 'high'] }
+  for (const [first, next] of [[model, family], [family, model]]) {
+    const file = path.join(tmp(), 'placeholders.json')
+    const load = models => groupsFor(models, new PlaceholderPool(file))
+    const id = 'magpie-acme-solver-high'
+    assert.equal(resolveVariant(id, load([first])).ref, first.id)
+    assert.equal(resolveVariant(id, load([next])), undefined)
+    const both = load([next, first])
+    assert.equal(resolveVariant(id, both).ref, first.id)
+    for (const f of both) for (const v of f.variants) {
+      const choice = resolveVariant(v.id, both)
+      assert.equal(choice.ref, f.ref)
+      assert.equal(choice.effort, v.effort)
+    }
+  }
+})
+
+test('a legacy hashed id keeps its number even if the original clash is filtered out on upgrade', () => {
+  const file = path.join(tmp(), 'placeholders.json')
+  const model = { id: 'acme/model_a', efforts: ['high'] }
+  const id = 'magpie-acme-model-a-0ead62-high'
+  const old = new PlaceholderPool(file).bind(['magpie-acme-model-a', id])
+  const p = new PlaceholderPool(file)
+  const groups = groupsFor([model], p)
+  const { catalogue } = injectCatalogue({ models: {} }, groups, p)
+  assert.equal(groups[0].variants[0].id, id)
+  assert.equal(numberOf(catalogue.models[id]), old.get(id))
+  assert.equal(groupsFor([model], new PlaceholderPool(file))[0].variants[0].id, id)
+})
+
+test('an ambiguous legacy id stays unavailable even after a restart with just one candidate', () => {
+  for (const [id, models] of [
+    ['magpie-p-a-b', [{ id: 'p/a_b' }, { id: 'p/a-b' }]],
+    ['magpie-p-m-high', [{ id: 'p/m', efforts: ['high'] }, { id: 'p/m-high' }]],
+  ]) {
+    const file = path.join(tmp(), 'placeholders.json')
+    const number = new PlaceholderPool(file).bind([id]).get(id)
+    for (const selection of [models, [models[0]], [models[1]]]) {
+      const p = new PlaceholderPool(file)
+      const families = groupsFor(selection, p)
+      const { catalogue, added } = injectCatalogue({ models: {} }, families, p)
+      assert.equal(resolveVariant(id, families), undefined)
+      assert.equal(added.length, selection.length)
+      assert.deepEqual(added.map(key => resolveVariant(key, families).ref), selection.map(m => m.id))
+      for (const key of added) assert.notEqual(numberOf(catalogue.models[key]), number)
+    }
+  }
+})
+
+test('a known legacy hash leaves one owner for the plain id', () => {
+  const file = path.join(tmp(), 'placeholders.json')
+  const ids = ['magpie-acme-model-a', 'magpie-acme-model-a-0ead62']
+  const old = new PlaceholderPool(file).bind(ids)
+  const p = new PlaceholderPool(file)
+  const models = [{ id: 'acme/model-a' }, { id: 'acme/model_a' }]
+  const groups = groupsFor(models, p)
+  const { catalogue, added } = injectCatalogue({ models: {} }, groups, p)
+  assert.deepEqual(added, ids)
+  for (const id of ids) assert.equal(numberOf(catalogue.models[id]), old.get(id))
+})
+
+test('a new level that overlaps an existing model preserves the other levels and their numbers', () => {
+  const file = path.join(tmp(), 'placeholders.json')
+  const family = { id: 'p/m', efforts: ['low'] }
+  const standalone = { id: 'p/m-high' }
+  const load = models => {
+    const p = new PlaceholderPool(file)
+    const groups = groupsFor(models, p)
+    return { groups, ...injectCatalogue({ models: {} }, groups, p) }
+  }
+  const initial = load([family, standalone])
+  const expanded = { ...family, efforts: ['high', 'low', 'medium', 'ultra'] }
+  for (const models of [[standalone, expanded], [expanded], [expanded, standalone]]) {
+    const { groups, catalogue } = load(models)
+    const solver = groups.find(f => f.ref === family.id)
+    assert.equal(solver.group, 'magpie-p-m')
+    assert.deepEqual(solver.efforts, ['low', 'medium'])
+    assert.equal(catalogue.models['magpie-p-m-low'].model, initial.catalogue.models['magpie-p-m-low'].model)
+    assert.equal(resolveVariant('magpie-p-m-high', groups)?.ref, models.includes(standalone) ? standalone.id : undefined)
+  }
+})
+
+test('a real model can already have the id formed by adding the hash suffix', () => {
+  const models = ['acme/model-a', 'acme/model_a', 'acme/model-a-0ead62'].map(id => ({ id }))
+  const groups = groupsFor(models)
+  assert.equal(new Set(groups.map(f => f.group)).size, models.length)
+  for (const f of groups) assert.equal(resolveVariant(f.group, groups).ref, f.ref)
+})
+
+test('the picker omits effort aliases that the Gemini gateway silently converts', () => {
+  const p = pool()
+  const families = groupsFor([
+    { id: 'test/full', efforts: ['none', 'minimal', 'low', 'high', 'max', 'ultra', 'persistent'] },
+    { id: 'test/default', efforts: ['none'] },
+  ], p)
+  const { catalogue, added } = injectCatalogue(googleCatalogue(), families, p)
+  const levels = ['low', 'high', 'max', 'persistent']
+  assert.deepEqual(added, [...levels.map(e => 'magpie-test-full-' + e), 'magpie-test-default'])
+  assert.deepEqual(catalogue.groupedModels['magpie-test-full'].supportedThinkingLevels.map(l => l.thinkingSuffix), levels)
+  assert.equal(resolveVariant('magpie-test-full-persistent', families).effort, 'persistent')
+  assert.equal(resolveVariant('magpie-test-default', families).effort, '')
+  for (const alias of ['none', 'minimal', 'ultra']) {
+    const old = 'magpie-test-full-' + alias
+    assert.equal(resolveVariant(old, families), undefined)
+    assert.equal(roleIds(families).includes(old), false)
+    assert.equal(resolveVariant(old, groupsFor([{ id: 'test/full-' + alias }], p)), undefined)
+  }
+})
+
 test('resolveVariant maps an entry back to the magpie model and level', () => {
   const families = groupsFor(MODELS)
   const sol = resolveVariant('magpie-acme-gpt-6.2-sol-high', families)
@@ -172,6 +312,15 @@ test('injectCatalogue skips what has no placeholder left', () => {
   assert.equal(skipped[0].why, 'placeholders')
 })
 
+test('the catalogue and roles agree when there are only enough placeholders for some levels', () => {
+  const partial = { bind: ids => new Map([[ids[1], BAND.from]]) }
+  const { catalogue, offered, added } = injectCatalogue(googleCatalogue(), groupsFor(MODELS), partial)
+  assert.deepEqual(added, ['magpie-acme-gpt-6.2-sol-high'])
+  assert.deepEqual(offered.map(f => f.efforts), [['high']])
+  assert.deepEqual(roleIds(offered), ['magpie-acme-gpt-6.2-sol', ...added])
+  assert.equal(catalogue.groupedModels[offered[0].group].defaultThinkingSuffix, 'high')
+})
+
 test('injectCatalogue stops at maxEntries, whole models at a time', () => {
   const { added, skipped } = injectCatalogue(googleCatalogue(), groupsFor(MODELS), pool(), { maxEntries: 2 })
   assert.deepEqual(added, ['magpie-deepseek-deepseek-v4-pro'])
@@ -206,7 +355,7 @@ const experiments = () => ({
 const offered = (ids, roles) => ids.filter(id => new Set(roles).has(id.replace(/-(low|medium|high|xhigh|max)$/, '')))
 
 test("injectRoles offers magpie's entries in both Orchestrator roles, after Google's", () => {
-  const families = groupsFor([MODELS[0], MODELS[1], { id: 'x/y', name: 'Y', context: 400000, efforts: ['none', 'ultra', 'high'] }])
+  const families = groupsFor([MODELS[0], MODELS[1], { id: 'x/y', efforts: ['persistent', 'high'] }, { id: 'x/model-max' }])
   const before = experiments()
   const { response, found, added } = injectRoles(before, families)
   assert.equal(found, true)
@@ -215,7 +364,7 @@ test("injectRoles offers magpie's entries in both Orchestrator roles, after Goog
   assert.deepEqual(roles.orchestrators.slice(0, 2), ['gemini-4-neon', 'claude-opus-5-5'], "Google's own stay first")
   assert.equal(roles.executors[0], 'gemini-4-hydrogen')
   const ids = families.flatMap(f => f.variants.map(v => v.id))
-  assert.deepEqual(offered(ids, roles.orchestrators), ids, 'every magpie entry passes the UI filter, -ultra and -none too')
+  assert.deepEqual(offered(ids, roles.orchestrators), ids, 'persistent and models named like an effort pass the UI filter')
   assert.deepEqual(offered(ids, roles.executors), ids)
   assert.deepEqual(response.flags[0], before.flags[0])
   assert.equal(JSON.parse(before.flags[1].stringValue).orchestrators.length, 2, 'the response passed in is not changed')

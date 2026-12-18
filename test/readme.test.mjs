@@ -8,11 +8,24 @@ import { DEFAULT_API_PROVIDER, DEFAULT_MAX_ENTRIES } from '../lib/catalog.mjs'
 
 const read = file => fs.readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
 const READMES = ['README.md', 'README.en.md']
+
+test('both READMEs put credential and profile access notices before the first section', () => {
+  for (const file of READMES) {
+    const intro = read(file).split(/^## /m)[0]
+    const notice = intro.split('> [!IMPORTANT]')[1]?.split(/\n\n/)[0]
+    for (const term of ['Google', 'Windows', 'shell=all', 'shell=off', 'backupProfiles', file === 'README.md' ? '读取凭据' : 'Reads credentials']) {
+      assert.ok(notice?.includes(term), file + ' notice is missing ' + term)
+    }
+  }
+})
+
 const DEFAULTS = {
   port: String(DEFAULT_PORT),
   shell: optionsOf({}).shell,
+  backupProfiles: String(optionsOf({}).backupProfiles),
   maxEntries: String(DEFAULT_MAX_ENTRIES),
   orchestrator: optionsOf({}).orchestrator,
+  teamwork: optionsOf({}).teamwork,
   upstream: DEFAULT_UPSTREAM,
   proxy: '',
   apiProvider: DEFAULT_API_PROVIDER,
@@ -37,6 +50,7 @@ test('each README lists every option with the default the code gives it', () => 
 
 test("package.json offers magpie the options with the code's defaults", () => {
   const { options } = JSON.parse(read('package.json')).magpie
+  assert.deepEqual(Object.keys(options).sort(), Object.keys(DEFAULTS).sort())
   for (const [name, value] of Object.entries(options)) assert.equal(String(value), DEFAULTS[name], name)
 })
 

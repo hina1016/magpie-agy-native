@@ -17,16 +17,21 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
 const (
-	chunkSize = 32 * 1024
+	badConfigExit = 78
+	chunkSize     = 32 * 1024
 	// The local endpoint accepts a 64 MiB request. Base64 and the JSON frame fit here.
 	maxLine = 96 * 1024 * 1024
 )
+
+var badConfig = errors.New("invalid forwarder configuration")
 
 type Header struct {
 	Name  string `json:"name"`
@@ -72,16 +77,29 @@ func newForwarder(proxy string) (*forwarder, error) {
 	transport.Proxy = nil
 	if proxy != "" {
 		parsed, err := url.Parse(proxy)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
 			transport.CloseIdleConnections()
 			return nil, fmt.Errorf("invalid HTTP proxy")
 		}
-		// Set both spellings before the first request. ProxyFromEnvironment also
-		// honors NO_PROXY, for either an HTTP or HTTPS upstream.
-		for _, key := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"} {
-			os.Setenv(key, proxy)
+		// Let Go match NO_PROXY and loopback addresses. The first call caches
+		// the bypass rules. Only a marker goes in the environment, never the
+		// selected URL or its credentials. No request uses the marker itself.
+		for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY"} {
+			if err := os.Setenv(key, "http://proxy.invalid"); err != nil {
+				return nil, fmt.Errorf("could not configure HTTP proxy")
+			}
+			defer os.Unsetenv(key)
 		}
-		transport.Proxy = http.ProxyFromEnvironment
+		if _, err := http.ProxyFromEnvironment(&http.Request{URL: parsed}); err != nil {
+			return nil, fmt.Errorf("could not configure HTTP proxy")
+		}
+		transport.Proxy = func(r *http.Request) (*url.URL, error) {
+			useProxy, err := http.ProxyFromEnvironment(r)
+			if err != nil || useProxy == nil {
+				return nil, err
+			}
+			return parsed, nil
+		}
 	}
 	// An empty POST with an idempotency key is replayable by net/http even
 	// without GetBody. A fresh connection may not take that retry path.
@@ -213,10 +231,31 @@ func (f *forwarder) start(message Message) {
 	}()
 }
 
+// Transport errors can quote request URLs, headers and arbitrary proxy replies.
+// Only a fixed reason travels back to the daemon and its log.
+func requestError(err error) string {
+	var dns *net.DNSError
+	var cert *tls.CertificateVerificationError
+	switch {
+	case errors.Is(err, syscall.ECONNREFUSED), runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(10061)): // WSAECONNREFUSED
+		return "connection refused"
+	case errors.Is(err, context.Canceled):
+		return "request canceled"
+	case os.IsTimeout(err):
+		return "request timed out"
+	case errors.As(err, &dns):
+		return "DNS lookup failed"
+	case errors.As(err, &cert):
+		return "TLS verification failed"
+	default:
+		return "HTTP transport failed"
+	}
+}
+
 func (f *forwarder) serve(entry *call, message Message) {
 	httpRequest, err := http.NewRequestWithContext(entry.ctx, message.Method, message.URL, bytes.NewReader(message.Body))
 	if err != nil {
-		f.emit(Message{Type: "error", ID: message.ID, Error: err.Error()})
+		f.emit(Message{Type: "error", ID: message.ID, Error: "invalid HTTP request"})
 		return
 	}
 	httpRequest.ContentLength = int64(len(message.Body))
@@ -237,12 +276,12 @@ func (f *forwarder) serve(entry *call, message Message) {
 	}
 	response, err := client.Do(httpRequest)
 	if err != nil {
-		f.emit(Message{Type: "error", ID: message.ID, Error: err.Error()})
+		f.emit(Message{Type: "error", ID: message.ID, Error: requestError(err)})
 		return
 	}
 	body, err := decodedBody(response)
 	if err != nil {
-		f.emit(Message{Type: "error", ID: message.ID, Error: err.Error()})
+		f.emit(Message{Type: "error", ID: message.ID, Error: "could not decode HTTP response"})
 		return
 	}
 	defer body.Close()
@@ -274,7 +313,7 @@ func (f *forwarder) serve(entry *call, message Message) {
 		}
 		if readErr != nil {
 			if readErr != io.EOF && entry.ctx.Err() == nil {
-				f.emit(Message{Type: "error", ID: message.ID, Error: readErr.Error()})
+				f.emit(Message{Type: "error", ID: message.ID, Error: requestError(readErr)})
 			} else if entry.ctx.Err() == nil {
 				f.emit(Message{Type: "end", ID: message.ID})
 			}
@@ -283,26 +322,38 @@ func (f *forwarder) serve(entry *call, message Message) {
 	}
 }
 
-func run() error {
-	proxy := ""
-	if len(os.Args) > 1 {
-		proxy = os.Args[1]
+// Require a distinct first frame, including an explicit empty proxy for direct
+// connections. An incomplete or incompatible startup cannot silently go direct.
+func configure(data []byte) (*forwarder, error) {
+	var config struct {
+		Type, Version string
+		Proxy         *string
 	}
-	f, err := newForwarder(proxy)
+	if json.Unmarshal(data, &config) != nil || config.Type != "configure" || config.Version != "2" || config.Proxy == nil {
+		return nil, fmt.Errorf("invalid startup frame")
+	}
+	return newForwarder(*config.Proxy)
+}
+
+func run() error {
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 64*1024), maxLine)
+	if !scanner.Scan() {
+		return scanner.Err()
+	}
+	f, err := configure(scanner.Bytes())
 	if err != nil {
-		return err
+		return badConfig
 	}
 	defer f.transport.CloseIdleConnections()
 	defer f.emptyOnce.Transport.(*http.Transport).CloseIdleConnections()
-	if err := f.emit(Message{Type: "ready", Version: "1"}); err != nil {
+	if err := f.emit(Message{Type: "ready", Version: "2"}); err != nil {
 		return err
 	}
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 64*1024), maxLine)
 	for scanner.Scan() {
 		var message Message
 		if err := json.Unmarshal(scanner.Bytes(), &message); err != nil {
-			return fmt.Errorf("invalid input frame: %w", err)
+			return fmt.Errorf("invalid input frame")
 		}
 		switch message.Type {
 		case "request":
@@ -329,7 +380,9 @@ func run() error {
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		if errors.Is(err, badConfig) {
+			os.Exit(badConfigExit)
+		}
 		os.Exit(1)
 	}
 }

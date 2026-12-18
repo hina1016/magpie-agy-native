@@ -11,7 +11,7 @@ import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { createProxy } from './lib/proxy.mjs'
 import { claimSuccession, waitingSuccessor, DRAIN_MS } from './lib/handover.mjs'
-import { allProfiles, applyBlock } from './lib/shell.mjs'
+import { managedProfiles, needsProfileMigration, applyBlock } from './lib/shell.mjs'
 import { forgetVolatile, KEY as VOLATILE_KEY } from './lib/winenv.mjs'
 import { askLocal } from './lib/local.mjs'
 import { NAME, VERSION, HEALTH_PATH, stateFile, dataDir, readJSON, makeLogger, connected, optionsOf } from './lib/paths.mjs'
@@ -32,7 +32,9 @@ const dir = dataDir()
 const file = stateFile()
 fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
 const log = makeLogger(dir, { echo: process.env.AGY_NATIVE_ECHO === '1' })
-const options = optionsOf(readJSON(path.join(dir, 'options.json'), {}))
+const optionsFile = path.join(dir, 'options.json')
+const savedOptions = readJSON(optionsFile, {})
+const options = optionsOf(savedOptions)
 if (process.env.AGY_NATIVE_PORT) options.port = Number(process.env.AGY_NATIVE_PORT)
 
 const tokenFile = path.join(dir, 'control.token')
@@ -149,14 +151,20 @@ try {
     process.exit(1)
   }
 }
-log('info', `${NAME} ${VERSION} (pid ${process.pid}) on 127.0.0.1:${options.port}, Google at ${options.upstream}` +
+log('info', `${NAME} ${VERSION} (pid ${process.pid}) on 127.0.0.1:${options.port}, Google at ${options.upstream || 'invalid upstream'}` +
   (from ? `, taking over from ${from.version} (pid ${from.pid})` : ''))
 fs.writeFileSync(path.join(dir, 'daemon.pid'), String(process.pid))
 
 // Windows: takes CLOUD_CODE_URL out of HKCU\Volatile Environment if it points at this
 // endpoint (winenv.mjs).
+// A newer supervisor may have disabled management while this process was
+// draining. Cleanup must also respect the current choice in that case.
+function managesEnvironment() {
+  return options.shell !== 'off' && readJSON(optionsFile, {})?.shell !== 'off'
+}
+
 async function forgetVariable() {
-  if (process.platform !== 'win32') return
+  if (process.platform !== 'win32' || !managesEnvironment()) return
   try {
     if (await forgetVolatile(`http://127.0.0.1:${options.port}`)) log('info', `CLOUD_CODE_URL taken out of ${VOLATILE_KEY}`)
   } catch (error) {
@@ -174,8 +182,9 @@ function takeOutBlocks() {
 }
 
 function takeOutOfProfiles(why) {
+  if (process.platform === 'win32' || !managesEnvironment()) return
   const backups = path.join(dir, 'backups')
-  for (const { file: profile } of allProfiles(os.homedir(), process.env)) {
+  for (const { file: profile } of managedProfiles(os.homedir(), process.env, dir, needsProfileMigration(savedOptions))) {
     try {
       if (applyBlock(profile, undefined, backups, { port: options.port })) log('info', `${why}: CLOUD_CODE_URL block taken out of ${profile}`)
     } catch (error) {

@@ -7,6 +7,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
+import { buildEnv, utilityEnv } from '../lib/child-env.mjs'
+import { system32 } from '../lib/winenv.mjs'
 
 const VERSION = 'go1.27.4'
 const HASHES = {
@@ -43,7 +45,7 @@ if (check) {
 if (!HASHES[hostKey] && !process.env.GO_ROOT) throw new Error(`Add the official SHA-256 for Go on ${hostKey} before using it as a build host`)
 
 function run(file, args, options) {
-  return execFileSync(file, args, { stdio: 'inherit', ...options })
+  return execFileSync(file, args, { stdio: 'inherit', env: utilityEnv(), ...options })
 }
 function download(url, destination) {
   return fetch(url).then(async response => {
@@ -66,7 +68,7 @@ async function go() {
     fs.mkdirSync(path.dirname(directory), { recursive: true })
     if (hostOS === 'windows') {
       const quote = value => `'` + String(value).replaceAll("'", "''") + `'`
-      run('powershell.exe', ['-NoProfile', '-Command', `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory(${quote(archive)}, ${quote(path.dirname(directory))})`])
+      run(system32('WindowsPowerShell/v1.0/powershell.exe'), ['-NoProfile', '-Command', `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory(${quote(archive)}, ${quote(path.dirname(directory))})`])
     } else {
       run('tar', ['-xzf', archive, '-C', path.dirname(directory)])
     }
@@ -75,13 +77,14 @@ async function go() {
 }
 
 const goBinary = await go()
-const buildEnv = {
-  ...process.env,
+const compilerEnv = {
+  ...buildEnv(),
   GOCACHE: path.join(cache, 'build'),
   GOPATH: path.join(cache, 'gopath'),
   GOMODCACHE: path.join(cache, 'mod'),
   CGO_ENABLED: '0',
   GOTOOLCHAIN: 'local',
+  GOENV: 'off',
 }
 fs.mkdirSync(path.join(root, 'native'), { recursive: true })
 const hashes = {}
@@ -90,7 +93,7 @@ for (const [platform, arch] of TARGETS) {
   const name = `agy-native-forwarder-${platform}-${arch}${platform === 'win32' ? '.exe' : ''}`
   run(goBinary, ['build', '-buildvcs=false', '-trimpath', '-ldflags=-s -w -buildid=', '-o', path.join(root, 'native', name), '.'], {
     cwd: path.join(root, 'native-src'),
-    env: { ...buildEnv, GOOS: platform === 'win32' ? 'windows' : platform, GOARCH: arch === 'x64' ? 'amd64' : arch },
+    env: { ...compilerEnv, GOOS: platform === 'win32' ? 'windows' : platform, GOARCH: arch === 'x64' ? 'amd64' : arch },
   })
   const bytes = fs.readFileSync(path.join(root, 'native', name))
   hashes[name] = createHash('sha256').update(bytes).digest('hex')

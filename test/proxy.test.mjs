@@ -6,9 +6,11 @@ import http from 'node:http'
 import zlib from 'node:zlib'
 import fs from 'node:fs'
 import path from 'node:path'
-import { createProxy, callerRefusal } from '../lib/proxy.mjs'
+import { createProxy, callerRefusal, magpieHeaders } from '../lib/proxy.mjs'
+import { createGoogleTransport } from '../lib/google-transport.mjs'
 import { PLACEHOLDER_SIGNATURE } from '../lib/signatures.mjs'
 import { ID_PREFIX } from '../lib/models.mjs'
+import { NAME, VERSION } from '../lib/paths.mjs'
 import { request } from './request.mjs'
 import { tempDir } from './tempdir.mjs'
 
@@ -87,6 +89,15 @@ const envelope = (model, request = {}) => ({
     generationConfig: { maxOutputTokens: 100, thinkingConfig: { includeThoughts: false, thinkingBudget: 0 } }, ...request },
 })
 
+const handoff = { id: 'plan_1', name: 'exit_plan_mode', args: { plan: 'Reply OK.' } }
+function plannerReply(request, cloudCode) {
+  if (!request.tools?.some(t => t.functionDeclarations?.some(f => f.name === handoff.name))) return
+  const part = { functionCall: handoff }
+  if (!cloudCode) part.thoughtSignature = 'PLANNER-SIG'
+  const response = { candidates: [{ content: { role: 'model', parts: [part] }, finishReason: 'STOP' }] }
+  return 'data: ' + JSON.stringify(cloudCode ? { response } : response) + '\n\n'
+}
+
 before(async () => {
   googleServer = http.createServer(async (req, res) => {
     const body = await bodyOf(req)
@@ -114,7 +125,10 @@ before(async () => {
     }
     if (req.url.startsWith('/v1internal:streamGenerateContent')) {
       res.writeHead(200, { 'content-type': 'text/event-stream' })
-      if (JSON.parse(body).model === 'gemini-4-carbon-low') {
+      const { model, request } = JSON.parse(body)
+      const plan = plannerReply(request, true)
+      if (plan) return res.end(plan)
+      if (model === 'gemini-4-carbon-low') {
         res.write(googleStream.slice(0, 32))
         res.end(googleStream.slice(32))
         return
@@ -137,18 +151,28 @@ before(async () => {
         }
         return
       }
-      if (entry.body.rid?.startsWith('strict/')) {
-        const param = ['kind', 'wire'].find(field => field in entry.body)
-        if (param) {
-          res.writeHead(400, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ error: { index: 0, param, type: 'invalid_request_error' } }))
-          return
-        }
+      // magpie 0.1.6482 accepts req, older gateways may lack that field too.
+      const refused = entry.body.rid?.startsWith('legacy/') ? ['kind', 'wire', 'req'] : ['kind', 'wire']
+      const param = refused.find(field => field in entry.body)
+      if (param) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { index: 0, param, type: 'invalid_request_error' } }))
+        return
       }
       res.end('{"accepted":1,"skipped":0}')
       return
     }
     magpie.push(entry)
+    if (req.url.includes('broken-model') && body.includes('PRIVATE-ECHO')) {
+      if (req.url.includes(':streamGenerateContent')) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.end('data: {"error":{"message":"PRIVATE-ECHO"}}\n\n')
+      } else {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end('{"error":{"message":"PRIVATE-ECHO"}}')
+      }
+      return
+    }
     if (req.url.includes('broken-model')) {
       res.writeHead(429, { 'content-type': 'application/json' })
       res.end('{"error":{"code":429,"message":"every account is used up"}}')
@@ -160,6 +184,8 @@ before(async () => {
       return
     }
     res.writeHead(200, { 'content-type': 'text/event-stream' })
+    const plan = plannerReply(entry.body, false)
+    if (plan) return res.end(plan)
     res.write('data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Hel"}]}}]}\n\n')
     res.write('data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"},{"functionCall":{"id":"c1","name":"view_file","args":{"path":"a"}},"thoughtSignature":"REAL-SIG"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3,"totalTokenCount":15}}\n\n')
     res.end()
@@ -170,9 +196,9 @@ before(async () => {
   magpieUrl = `http://127.0.0.1:${magpiePort}`
   dir = tempDir('agy-native-proxy-')
   stateFile = path.join(dir, 'agy-native.json')
-  writeState({ enabled: true, gatewayUrl: magpieUrl, gatewayKey: 'agent-key', models: MODELS })
+  writeState({ enabled: true, gatewayUrl: magpieUrl, models: MODELS })
   proxy = createProxy({
-    stateFile, dataDir: path.join(dir, 'data'), options: { upstream: googleUrl }, token: 'secret',
+    stateFile, dataDir: path.join(dir, 'data'), googleTransport: createGoogleTransport({ origin: googleUrl }), token: 'secret',
     log: (level, message) => logs.push(`${level} ${message}`),
   })
   const address = await proxy.listen(0)
@@ -229,7 +255,8 @@ test('a magpie model is served by magpie, without the Google token or Cloud Code
   assert.equal(chunks[1].response.usageMetadata.promptTokenCount, 12, 'usage reaches the language server, which compacts by it')
   const asked = magpie.at(-1)
   assert.equal(asked.path, '/v1beta/models/acme/gpt-6.2-sol:streamGenerateContent?alt=sse')
-  assert.equal(asked.headers.authorization, 'Bearer agent-key')
+  assert.equal(asked.headers.authorization, undefined)
+  assert.equal(asked.headers['user-agent'], NAME + '/' + VERSION)
   assert.equal(asked.headers['x-magpie-session'], 'agy--42')
   assert.deepEqual(Object.keys(asked.body).sort(), ['contents', 'generationConfig'])
   assert.deepEqual(asked.body.generationConfig, { maxOutputTokens: 100, thinkingConfig: { thinkingLevel: 'high', includeThoughts: true } })
@@ -237,10 +264,14 @@ test('a magpie model is served by magpie, without the Google token or Cloud Code
 })
 
 test('the history sent back to magpie carries magpie its signature again', async () => {
+  const sessionId = 'level-change'
+  const first = await post('/v1internal:streamGenerateContent?alt=sse', envelope('magpie-acme-gpt-6.2-sol-high', { sessionId }))
+  const call = events(await first.text())[1].response.candidates[0].content.parts[1]
   const request = {
+    sessionId,
     contents: [
       { role: 'user', parts: [{ text: 'hi' }] },
-      { role: 'model', parts: [{ functionCall: { id: 'c1', name: 'view_file', args: { path: 'a' } }, thoughtSignature: PLACEHOLDER_SIGNATURE }] },
+      { role: 'model', parts: [call] },
       { role: 'user', parts: [{ functionResponse: { id: 'c1', name: 'view_file', response: { output: 'x' } } }] },
     ],
   }
@@ -249,6 +280,44 @@ test('the history sent back to magpie carries magpie its signature again', async
   const asked = magpie.at(-1)
   assert.equal(asked.body.contents[1].parts[0].thoughtSignature, 'REAL-SIG')
   assert.equal(asked.body.generationConfig.thinkingConfig.thinkingLevel, 'low')
+})
+
+test('Orchestrator hands the plan and tool result to the selected executor in the same session', async () => {
+  const high = 'magpie-acme-gpt-6.2-sol-high'
+  const googleModel = 'gemini-4-neon-high'
+  const endpoint = '/v1internal:streamGenerateContent?alt=sse'
+  const tools = [{ functionDeclarations: [{ name: handoff.name }] }]
+  const result = { functionResponse: { id: handoff.id, name: handoff.name, response: { output: 'Approved' } } }
+  for (const [planner, executor] of [[high, 'magpie-deepseek-v4-pro'], [high, googleModel], [googleModel, 'magpie-acme-gpt-6.2-sol-low']]) {
+    const sessionId = 'handoff-' + executor
+    const first = envelope(planner, { sessionId, tools })
+    const reply = await post(endpoint, first)
+    const plan = events(await reply.text())[0].response.candidates[0].content
+    assert.deepEqual(plan.parts[0].functionCall, handoff)
+    if (planner === high) {
+      const sent = magpie.at(-1)
+      assert.equal(plan.parts[0].thoughtSignature, PLACEHOLDER_SIGNATURE)
+      assert.equal(sent.body.generationConfig.thinkingConfig.thinkingLevel, 'high')
+      assert.equal(sent.headers['x-magpie-session'], 'agy-' + sessionId)
+    } else assert.deepEqual(JSON.parse(google.at(-1).body), first)
+
+    const contents = [...first.request.contents, plan, { role: 'model', parts: [result] }]
+    const next = envelope(executor, { sessionId, contents })
+    assert.equal((await post(endpoint, next)).status, 200)
+    if (executor === googleModel) {
+      assert.equal(google.at(-1).auth, 'Bearer GOOGLE-TOKEN')
+      assert.deepEqual(JSON.parse(google.at(-1).body), next)
+    } else {
+      const { headers, body, path } = magpie.at(-1)
+      assert.equal(headers.authorization, undefined)
+      assert.equal(headers['x-magpie-session'], 'agy-' + sessionId)
+      const low = executor.endsWith('-low')
+      assert.ok(path.includes(low ? 'acme/gpt-6.2-sol' : 'deepseek/v4-pro'))
+      assert.equal(body.generationConfig.thinkingConfig?.thinkingLevel, low ? 'low' : undefined)
+      assert.deepEqual(body.contents[1].parts, [{ functionCall: handoff }])
+      assert.deepEqual(body.contents[2], { role: 'user', parts: [result] })
+    }
+  }
 })
 
 // As agy's language server was seen to send it (2026-11-29): the stand-in comes back
@@ -273,6 +342,58 @@ test('the history as the language server really sends it reaches magpie fixed', 
   assert.equal(asked.contents[1].parts[1].thoughtSignature, 'REAL-SIG', "the model's own signature, put back")
   assert.deepEqual(asked.contents[2].parts, results, 'the tool results, from the user')
   assert.equal(JSON.stringify(asked).includes(RE_ENCODED), false, 'the re-encoded stand-in never reaches magpie')
+})
+
+test('parallel workers and a planner handing off to another model cannot swap tool signatures', async () => {
+  const planner = 'magpie-acme-gpt-6.2-sol-high'
+  const endpoint = '/v1internal:streamGenerateContent?alt=sse'
+  const initial = events(await (await post(endpoint, envelope(planner, { sessionId: 'plan' }))).text())
+  const call = initial[1].response.candidates[0].content.parts[1]
+  const replay = async (sessionId, model) => {
+    const response = await post('/v1internal:generateContent', envelope(model, {
+      sessionId, contents: [{ role: 'model', parts: [call] }],
+    }))
+    assert.equal(response.status, 200)
+  }
+  const start = magpie.length
+  await Promise.all([replay('worker', planner), replay('plan', 'magpie-deepseek-v4-pro'), replay('plan', 'magpie-acme-gpt-6.2-sol-low')])
+  const calls = magpie.slice(start)
+  assert.equal(calls.length, 3)
+  for (const { headers, path, body } of calls) {
+    const same = headers['x-magpie-session'] === 'agy-plan' && path.includes('acme/gpt-6.2-sol')
+    assert.equal(body.contents[0].parts[0].thoughtSignature, same ? 'REAL-SIG' : undefined)
+  }
+})
+
+test('a waiting successor reads the last model bindings and tool signatures after taking over', async t => {
+  const dataDir = path.join(dir, 'takeover')
+  const file = path.join(dir, 'takeover-state.json')
+  const before = { gatewayUrl: magpieUrl, gatewayKey: 'agent-key', models: [{ id: 'acme/model_a' }] }
+  const start = () => createProxy({ stateFile: file, dataDir, googleTransport: createGoogleTransport({ origin: googleUrl }) })
+  const first = start()
+  const next = start()
+  t.after(() => next.close())
+  const ask = (port, method, body) => request('http://127.0.0.1:' + port + '/v1internal:' + method, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  })
+  const id = 'magpie-acme-model-a'
+  let call, number
+  try {
+    fs.writeFileSync(file, JSON.stringify(before))
+    const { port } = await first.listen(0)
+    number = (await (await ask(port, 'fetchAvailableModels', {})).json()).models[id].model
+    const reply = await ask(port, 'streamGenerateContent?alt=sse', envelope(id))
+    call = events(await reply.text())[1].response.candidates[0].content.parts[1]
+  } finally {
+    await first.close()
+  }
+  fs.writeFileSync(file, JSON.stringify({ ...before, models: [{ id: 'acme/model-a' }, ...before.models] }))
+  const { port } = await next.listen(0)
+  const cat = await (await ask(port, 'fetchAvailableModels', {})).json()
+  assert.equal(cat.models[id].model, number)
+  assert.equal(cat.models[id].tagDescription, 'magpie · acme/model_a')
+  await ask(port, 'generateContent', envelope(id, { contents: [{ role: 'model', parts: [call] }] }))
+  assert.equal(magpie.at(-1).body.contents[0].parts[0].thoughtSignature, 'REAL-SIG')
 })
 
 test('a model without levels runs at its own default, unasked', async () => {
@@ -303,6 +424,16 @@ test("magpie's refusal reaches the language server as a status it doesn't retry"
   assert.match(body.error.message, /acme\/broken-model: magpie answered 429: every account is used up/)
 })
 
+test('a provider echo of the prompt in an HTTP or stream error stays out of the log', async () => {
+  const body = envelope('magpie-acme-broken-model', { contents: [{ role: 'user', parts: [{ text: 'PRIVATE-ECHO' }] }] })
+  const response = await post('/v1internal:generateContent', body)
+  assert.match((await response.json()).error.message, /PRIVATE-ECHO/, 'the caller still sees the provider error')
+  await post('/v1internal:streamGenerateContent?alt=sse', body).catch(() => {})
+  assert.ok(logs.some(line => line.includes('stream broke off')))
+  assert.ok(logs.some(line => line.includes('magpie answered 400')))
+  assert.doesNotMatch(logs.join('\n'), /PRIVATE-ECHO/)
+})
+
 test('other Cloud Code calls pass through', async () => {
   const response = await post('/v1internal:loadCodeAssist', { metadata: {} })
   assert.deepEqual(await response.json(), { ok: 'google' })
@@ -312,7 +443,7 @@ test('other Cloud Code calls pass through', async () => {
   assert.equal(health.models, 3)
 })
 
-test('Google generation reaches Usage for a custom agent', async () => {
+test('the first Google usage post matches the desktop agent and the gateway schema', async () => {
   const response = await post('/v1internal:generateContent', {
     ...envelope('gemini-4-carbon-high'), requestType: 'custom_agent', requestId: 'custom/1',
   })
@@ -323,29 +454,33 @@ test('Google generation reaches Usage for a custom agent', async () => {
   assert.equal(entries.length, 1)
   const [{ method, headers, body }] = entries
   assert.equal(method, 'POST')
-  assert.equal(headers.authorization, 'Bearer agent-key')
+  assert.equal(headers.authorization, undefined)
+  assert.equal(headers['user-agent'], NAME + '/' + VERSION)
   assert.equal(headers['content-type'], 'application/json')
   assert.equal(headers['sec-fetch-mode'], undefined)
   assert.equal(headers['x-magpie-session'], undefined)
   assert.equal(new Date(body.t).toISOString(), body.t)
   assert.ok(Number.isInteger(body.ms) && body.ms >= 0)
   assert.deepEqual(body, {
-    t: body.t, ms: body.ms, status: 200, rid: 'custom/1', agent: 'agy-native', kind: 'custom_agent',
-    provider: 'google', model: 'gemini-4-carbon', effort: 'high', wire: 'gemini-4-carbon-high',
+    t: body.t, ms: body.ms, status: 200, rid: 'custom/1', agent: 'antigravity',
+    provider: 'google', model: 'gemini-4-carbon', effort: 'high', req: 'gemini-4-carbon-high',
     in: 8, cache_read: 4, out: 5, reasoning: 2,
   })
+  assert.ok(logs.some(line => line.includes('custom_agent gemini-4-carbon-high → Google')))
 })
 
-test('a Google stream reports one cumulative count, including thoughts just once', async () => {
+test('a CLI stream reports one cumulative count under agy, including thoughts just once', async () => {
   const response = await post('/v1internal:streamGenerateContent?alt=sse', {
     ...envelope('gemini-4-carbon-low'), requestType: 'web_search', requestId: 'search/1',
-  })
+  }, { 'user-agent': 'antigravity/cli/1.6.0' })
   assert.equal(await response.text(), googleStream)
   const matches = () => reports.filter(entry => entry.body.rid === 'search/1')
   await waitFor(() => matches().length)
   assert.equal(matches().length, 1)
   const { body } = matches()[0]
-  assert.equal(body.kind, 'web_search')
+  assert.equal(body.agent, 'agy')
+  assert.ok(!('session' in body))
+  assert.equal(body.req, 'gemini-4-carbon-low')
   assert.equal(body.effort, 'low')
   assert.deepEqual([body.in, body.cache_read, body.out, body.reasoning], [8, 4, 5, 2])
 })
@@ -359,12 +494,38 @@ test('a checkpoint without a request id has a stable rid and keeps a model witho
     await waitFor(() => reports.length > count)
   }
   const [first, repeated, other] = reports.slice(start).map(entry => entry.body)
-  assert.equal(first.kind, 'checkpoint')
+  assert.equal(first.req, 'gemini-3-flash')
   assert.equal(first.model, 'gemini-3-flash')
   assert.equal(first.effort, undefined)
   assert.ok(first.rid)
   assert.equal(first.rid, repeated.rid)
   assert.notEqual(first.rid, other.rid)
+})
+
+test('non-loopback gateways keep their own authentication for generation and usage', () => {
+  const remote = { enabled: true, gatewayUrl: 'https://magpie.example:3425', gatewayKey: 'test-key' }
+  assert.deepEqual(magpieHeaders(remote), {
+    'content-type': 'application/json', 'user-agent': NAME + '/' + VERSION, authorization: 'Bearer test-key',
+  })
+  assert.throws(() => magpieHeaders({ ...remote, gatewayKey: '' }), /unavailable/)
+  assert.throws(() => magpieHeaders({ ...remote, enabled: false }), /unavailable/)
+})
+
+test('a previous local config still works without sending its saved key to either gateway route', async () => {
+  writeState({ enabled: true, gatewayUrl: magpieUrl, gatewayKey: 'agent-key', models: MODELS })
+  try {
+    assert.equal((await post('/v1internal:generateContent', envelope('magpie-deepseek-v4-pro'))).status, 200)
+    const rid = 'previous-config'
+    await post('/v1internal:generateContent', { ...envelope('gemini-4-carbon-high'), requestId: rid })
+    const report = () => reports.find(entry => entry.body.rid === rid)
+    await waitFor(report)
+    for (const entry of [magpie.at(-1), report()]) {
+      assert.equal(entry.headers.authorization, undefined)
+      assert.equal(entry.headers['user-agent'], NAME + '/' + VERSION)
+    }
+  } finally {
+    writeState({ enabled: true, gatewayUrl: magpieUrl, models: MODELS })
+  }
 })
 
 test('no reporting for gateway models, other RPCs, missing usage or a disabled row', async () => {
@@ -394,20 +555,20 @@ test('Google finishes before the usage post and a failure only logs its status',
   assert.equal(reports.filter(entry => entry.body.rid === 'failure').length, 1)
 })
 
-test('a strict Magpie gateway gets the same rid with the original model in req and remembers rejected fields', async () => {
+test('an older gateway refusing req gets the same rid without it on retry and no more rejected fields', async () => {
   const start = reports.length
-  for (const rid of ['strict/1', 'strict/2']) {
+  for (const rid of ['legacy/1', 'legacy/2']) {
     await post('/v1internal:generateContent', { ...envelope('gemini-4-carbon-high'), requestId: rid })
-    await waitFor(() => reports.some(entry => entry.body.rid === rid && entry.body.req && !entry.body.kind && !entry.body.wire))
+    await waitFor(() => reports.some(entry => entry.body.rid === rid && !entry.body.req))
   }
-  const rows = reports.slice(start).map(entry => entry.body)
-  assert.equal(rows[0].kind, 'agent')
-  assert.equal(rows[0].wire, 'gemini-4-carbon-high')
-  assert.equal(rows.filter(row => row.rid === 'strict/2').length, 1)
-  const accepted = rows.filter(row => !row.kind && !row.wire)
-  assert.deepEqual(accepted.map(row => row.rid), ['strict/1', 'strict/2'])
+  const [initial, ...accepted] = reports.slice(start).map(entry => entry.body)
+  assert.equal(initial.req, 'gemini-4-carbon-high')
+  assert.deepEqual(initial, { ...accepted[0], req: initial.req })
+  assert.deepEqual(accepted.map(row => row.rid), ['legacy/1', 'legacy/2'])
   for (const row of accepted) {
-    assert.equal(row.req, 'gemini-4-carbon-high')
+    assert.ok(!('req' in row))
+    assert.ok(!('session' in row))
+    assert.equal(row.agent, 'antigravity')
     assert.equal(row.model, 'gemini-4-carbon')
     assert.equal(row.effort, 'high')
     assert.equal(row.out, 5)
@@ -465,29 +626,29 @@ test('callerRefusal names what gives a web page away', () => {
   for (const host of ['127.0.0.1:47390', 'localhost:47390', 'LOCALHOST:47390', ' 127.0.0.1:47390 '])
     assert.equal(callerRefusal({ host, ...json }, at), undefined, host)
   for (const host of ['127.0.0.1', '127.0.0.1:1', 'localhost:47391', '[::1]:47390', 'x.localhost:47390', 'evil.example:47390', '127.0.0.1.nip.io:47390', 'localhost.:47390'])
-    assert.equal(callerRefusal({ host, ...json }, at), `Host ${JSON.stringify(host)}`, host)
-  assert.equal(callerRefusal(json, at), 'Host ""')
-  assert.equal(callerRefusal({ host: '127.0.0.1:47390' }), 'Host "127.0.0.1:47390"', 'no port given: nothing passes')
+    assert.equal(callerRefusal({ host, ...json }, at), 'Host', host)
+  assert.equal(callerRefusal(json, at), 'Host')
+  assert.equal(callerRefusal({ host: '127.0.0.1:47390' }), 'Host', 'no port given: nothing passes')
   const loopback = { host: '127.0.0.1:47390', ...json }
-  assert.equal(callerRefusal({ ...loopback, origin: 'null' }, at), 'Origin "null"')
-  assert.equal(callerRefusal({ ...loopback, origin: 'http://127.0.0.1:47390' }, at), 'Origin "http://127.0.0.1:47390"')
-  assert.equal(callerRefusal({ ...loopback, 'sec-fetch-site': 'cross-site' }, at), 'Sec-Fetch-Site "cross-site"')
+  assert.equal(callerRefusal({ ...loopback, origin: 'null' }, at), 'Origin')
+  assert.equal(callerRefusal({ ...loopback, origin: 'http://127.0.0.1:47390' }, at), 'Origin')
+  assert.equal(callerRefusal({ ...loopback, 'sec-fetch-site': 'cross-site' }, at), 'Sec-Fetch-Site')
   // what Node's own fetch adds, and what every browser sends
-  assert.equal(callerRefusal({ ...loopback, 'sec-fetch-mode': 'cors' }, at), 'Sec-Fetch-Mode "cors"')
-  assert.equal(callerRefusal({ ...loopback, 'sec-fetch-dest': 'empty' }, at), 'Sec-Fetch-Dest "empty"')
+  assert.equal(callerRefusal({ ...loopback, 'sec-fetch-mode': 'cors' }, at), 'Sec-Fetch-Mode')
+  assert.equal(callerRefusal({ ...loopback, 'sec-fetch-dest': 'empty' }, at), 'Sec-Fetch-Dest')
   // a generation has to be JSON: a browser posts text/plain, a form or no type without asking first
   assert.equal(callerRefusal({ ...loopback, 'content-type': 'application/json; charset=utf-8' }, at), undefined)
   assert.equal(callerRefusal({ ...loopback, 'content-type': 'Application/JSON' }, at), undefined)
-  assert.equal(callerRefusal({ ...loopback, 'content-type': 'text/plain' }, at), 'Content-Type "text/plain" on a generation')
-  assert.equal(callerRefusal({ host: '127.0.0.1:47390' }, at), 'Content-Type "" on a generation')
-  assert.equal(callerRefusal({ host: '127.0.0.1:47390' }, { port: 47390, pathname: '/v1internal:generateContent' }), 'Content-Type "" on a generation')
+  assert.equal(callerRefusal({ ...loopback, 'content-type': 'text/plain' }, at), 'Content-Type')
+  assert.equal(callerRefusal({ host: '127.0.0.1:47390' }, at), 'Content-Type')
+  assert.equal(callerRefusal({ host: '127.0.0.1:47390' }, { port: 47390, pathname: '/v1internal:generateContent' }), 'Content-Type')
   assert.equal(callerRefusal({ host: '127.0.0.1:47390' }, { port: 47390, pathname: '/__agy-native/health' }), undefined, "the plugin's own health check")
 })
 
 test('the catalogue and role lines are written when they change, not at every fetch', async () => {
   const lines = []
   const quiet = createProxy({
-    stateFile, dataDir: path.join(dir, 'data-log'), options: { upstream: googleUrl },
+    stateFile, dataDir: path.join(dir, 'data-log'), googleTransport: createGoogleTransport({ origin: googleUrl }),
     log: (level, message) => lines.push(`${level} ${message}`),
   })
   const { port } = await quiet.listen(0)
@@ -509,7 +670,7 @@ test('the catalogue and role lines are written when they change, not at every fe
 test('no prompt, reply, Google token or gateway key reaches the log', async () => {
   const lines = []
   const logged = createProxy({
-    stateFile, dataDir: path.join(dir, 'data-private'), options: { upstream: googleUrl }, token: 'secret',
+    stateFile, dataDir: path.join(dir, 'data-private'), googleTransport: createGoogleTransport({ origin: googleUrl }), token: 'secret',
     log: (level, message) => lines.push(`${level} ${message}`),
   })
   const { port } = await logged.listen(0)

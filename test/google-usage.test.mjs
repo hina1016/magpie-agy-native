@@ -1,6 +1,19 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createGoogleUsageReader } from '../lib/google-usage.mjs'
+import { createGoogleUsageReader, googleGeneration } from '../lib/google-usage.mjs'
+
+test('magpie can match the report to the local step even when both clients send the same envelope', () => {
+  const envelope = { model: 'gemini-4-carbon-high', requestId: 'request/1', userAgent: 'antigravity', request: { sessionId: '-42' } }
+  const body = Buffer.from(JSON.stringify(envelope))
+  for (const [header, agent] of [
+    ['antigravity/cli/1.6.0', 'agy'], ['antigravity/hub/2.37.0', 'antigravity'],
+    ['antigravity/client', 'antigravity'], [undefined, 'antigravity'],
+  ]) {
+    assert.deepEqual(googleGeneration(envelope, body, header), {
+      rid: 'request/1', agent, provider: 'google', req: 'gemini-4-carbon-high', model: 'gemini-4-carbon', effort: 'high',
+    })
+  }
+})
 
 function readUsage(text) {
   const reader = createGoogleUsageReader()

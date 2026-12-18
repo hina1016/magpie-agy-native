@@ -59,7 +59,10 @@ test('switched off with no supervisor left, the endpoint takes its own block out
   assert.match(fs.readFileSync(zshrc, 'utf8'), /CLOUD_CODE_URL/, 'the block stays while the row is on')
 
   fs.writeFileSync(state, '{}')
-  await waitFor(() => fs.readFileSync(zshrc, 'utf8') === '# mine\n')
+  if (process.platform === 'win32') {
+    await new Promise(r => setTimeout(r, 400))
+    assert.match(fs.readFileSync(zshrc, 'utf8'), /CLOUD_CODE_URL/, 'Windows never manages profiles')
+  } else await waitFor(() => fs.readFileSync(zshrc, 'utf8') === '# mine\n')
   assert.equal(fs.readFileSync(profile, 'utf8'), theirs)
   const after = await health()
   assert.equal(after.pid, child.pid, 'it still serves the language servers started before')
@@ -67,7 +70,7 @@ test('switched off with no supervisor left, the endpoint takes its own block out
   await waitFor(async () => (await health())?.googleTransport === 'go')
   assert.equal((await health()).googleTransport, 'go', 'the real daemon uses Go, not a test-only module')
   const log = fs.readFileSync(path.join(data, 'daemon.log'), 'utf8')
-  assert.match(log, /switched off in magpie: CLOUD_CODE_URL block taken out of .*\.zshrc/)
+  if (process.platform !== 'win32') assert.match(log, /switched off in magpie: CLOUD_CODE_URL block taken out of .*\.zshrc/)
 })
 
 test('with magpie gone and nothing using it, the endpoint takes its block out and goes; magpie’s checks or requests keep it', { timeout: 30000 }, async t => {
@@ -122,7 +125,8 @@ test('with magpie gone and nothing using it, the endpoint takes its block out an
   const code = await Promise.race([exited, new Promise(r => setTimeout(r, 5000, 'still running'))])
   await watching
   assert.equal(code, 0)
-  assert.equal(fs.readFileSync(zshrc, 'utf8'), '# mine\n')
+  if (process.platform === 'win32') assert.match(fs.readFileSync(zshrc, 'utf8'), /CLOUD_CODE_URL/)
+  else assert.equal(fs.readFileSync(zshrc, 'utf8'), '# mine\n')
   assert.match(fs.readFileSync(path.join(data, 'daemon.log'), 'utf8'), /stopping: magpie gone for \d+ min, and nothing used the endpoint for \d+ min/)
 })
 
@@ -178,4 +182,31 @@ test('time asleep counts neither as magpie gone nor as idle: after a wake the en
   assert.equal(code, 0)
   assert.equal(fs.readFileSync(zshrc, 'utf8'), '# mine\n')
   assert.match(log(), /stopping: magpie gone for \d+ min, and nothing used the endpoint for \d+ min/)
+})
+
+test('manual mode never removes an existing block during idle shutdown or switch-off', async t => {
+  for (const enabled of [false, true]) {
+    const home = tempDir('agy-native-manual-daemon-')
+    const data = path.join(home, 'data')
+    const state = path.join(home, 'state.json')
+    const port = await freePort()
+    fs.mkdirSync(data)
+    fs.writeFileSync(state, JSON.stringify({ enabled, gatewayUrl: 'http://127.0.0.1:9' }))
+    fs.writeFileSync(path.join(data, 'options.json'), JSON.stringify({ port, shell: 'off' }))
+    const profile = path.join(home, '.zshrc')
+    const text = withBlock('# user\n', blockFor('sh', port))
+    fs.writeFileSync(profile, text)
+    const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, SystemRoot: process.env.SystemRoot,
+      AGY_NATIVE_STATE: state, AGY_NATIVE_DATA: data, AGY_NATIVE_PORT: String(port), AGY_NATIVE_CHECK_MS: '100',
+      AGY_NATIVE_GONE_MS: '600', AGY_NATIVE_RETIRE_MS: '600' }
+    const child = spawn(process.execPath, [DAEMON], { env, stdio: 'ignore' })
+    t.after(() => child.kill())
+    const health = () => request('http://127.0.0.1:' + port + '/__agy-native/health').then(r => r.json()).catch(() => undefined)
+    await waitFor(health)
+    if (enabled) await waitFor(() => child.exitCode === 0)
+    else await new Promise(r => setTimeout(r, 400))
+    assert.equal(fs.readFileSync(profile, 'utf8'), text)
+    assert.equal(fs.existsSync(path.join(data, 'backups')), false)
+    child.kill()
+  }
 })

@@ -20,7 +20,7 @@ test('the block sets CLOUD_CODE_URL only when the endpoint answers as itself', (
   assert.match(sh, /\*'"name":"magpie-agy-native"'\*\) export CLOUD_CODE_URL=http:\/\/127\.0\.0\.1:47390/)
   assert.match(sh, /^case \$- in\n\*i\*\)$/m)
   assert.doesNotMatch(sh, /ANTIGRAVITY_RESOLVING_ENVIRONMENT/)
-  assert.match(blockFor('sh', 47390, 'app'), /^if \[ -n "\$ANTIGRAVITY_RESOLVING_ENVIRONMENT" \]; then$/m)
+  assert.match(blockFor('sh', 47390, 'app'), /^if \[ -n "\$\{ANTIGRAVITY_RESOLVING_ENVIRONMENT-\}" \]; then$/m)
   const fish = blockFor('fish', 47390, 'app')
   assert.match(fish, /^if set -q ANTIGRAVITY_RESOLVING_ENVIRONMENT; and begin$/m)
   assert.match(fish, /end \| string match -q -- '\*"name":"magpie-agy-native"\*'/)
@@ -55,6 +55,15 @@ test('the block is valid shell and exports nothing while the endpoint is down', 
   // and in a profile with errexit and pipefail on
   const strict = 'set -e\n(set -o pipefail) 2>/dev/null && set -o pipefail\n' + blockFor('sh', 9, 'all')
   for (const shell of SHELLS) assert.equal(await exported(shell, strict), 'url=unset', shell)
+})
+
+test('app scope tolerates nounset in a terminal without the app marker', async () => {
+  const block = 'set -u\n' + blockFor('sh', 9, 'app')
+  for (const shell of SHELLS) {
+    const { url, stderr } = await runBlock(shell, block)
+    assert.equal(url, 'url=unset', shell)
+    assert.doesNotMatch(stderr, /ANTIGRAVITY_RESOLVING_ENVIRONMENT/, shell)
+  }
 })
 
 test('another program on the port gets no CLOUD_CODE_URL, and so no Google token', async t => {
@@ -186,7 +195,7 @@ test('applyBlock writes through a linked profile, keeps a backup, and takes the 
     throw error
   }
   const backups = path.join(dir, 'backups')
-  assert.equal(applyBlock(link, blockFor('sh', 47390), backups), true)
+  assert.equal(applyBlock(link, blockFor('sh', 47390), backups, { backup: true }), true)
   assert.ok(fs.lstatSync(link).isSymbolicLink(), 'the link is kept')
   assert.match(fs.readFileSync(real, 'utf8'), /CLOUD_CODE_URL/)
   if (process.platform !== 'win32') assert.equal(fs.statSync(real).mode & 0o777, 0o640, 'its mode is kept')

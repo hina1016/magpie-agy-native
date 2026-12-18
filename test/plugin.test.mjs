@@ -9,7 +9,7 @@ import { VERSION, localStamp } from '../lib/paths.mjs'
 
 const read = file => fs.readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
 
-test('the agent row is a switch whose file holds magpie’s key', () => {
+test('the agent row writes the local address and models without a gateway key', () => {
   assert.equal(agent.id, 'agy-native')
   assert.equal(agent.config, '~/.config/magpie/agy-native.json')
   assert.equal(agent.format, 'json')
@@ -21,10 +21,9 @@ test('the agent row is a switch whose file holds magpie’s key', () => {
   assert.deepEqual(out, {
     enabled: true,
     gatewayUrl: 'http://127.0.0.1:3425',
-    gatewayKey: 'mk-agent',
     models: [{ id: 'acme/gpt-6.2-sol', name: 'GPT-6.2 Sol', context: 922000, output: 128000, images: true, efforts: ['low'] }],
   })
-  assert.deepEqual(connect({ gateway: { url: 'u', key: 'k' } }).models, [])
+  assert.deepEqual(connect({ gateway: { url: 'http://localhost:3425' } }).models, [])
 })
 
 test('agent.js uses nothing magpie’s engine lacks', () => {

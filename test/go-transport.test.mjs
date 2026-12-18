@@ -11,6 +11,58 @@ import { createGoogleTransport } from '../lib/google-transport.mjs'
 const listen = server => new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)))
 const available = fs.existsSync(nativeBinary())
 
+test('Go gets only its own environment and reads proxy authentication from the startup pipe', { skip: !available && 'run scripts/build-native.mjs first', timeout: 5000 }, async t => {
+  let authorization
+  const server = http.createServer((req, res) => {
+    authorization = req.headers['proxy-authorization']
+    res.end('proxied')
+  })
+  const port = await listen(server)
+  const proxy = `http://example:TEST-ONLY@127.0.0.1:${port}`
+  const env = new Proxy({ HTTPS_PROXY: proxy, NO_PROXY: 'direct.invalid', API_KEY: 'unrelated', AGY_NATIVE_DATA: 'unrelated' }, {
+    ownKeys() { throw new Error('the environment must not be enumerated') },
+  })
+  let launch
+  const transport = createGoTransport({
+    origin: 'http://upstream.invalid', env, proxy,
+    spawnProcess: (file, args, options) => {
+      // Capture the selected variables before Node adds runtime-specific entries.
+      launch = { args, env: { ...options.env }, stderr: options.stdio[2] }
+      return spawn(file, args, options)
+    },
+  })
+  t.after(async () => {
+    await transport.close()
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+  })
+  const response = await transport.send({ pathAndQuery: '/via-proxy' })
+  assert.deepEqual(launch, { args: [], env: { NO_PROXY: 'direct.invalid' }, stderr: 'ignore' })
+  assert.equal(await response.text(), 'proxied')
+  assert.equal(authorization, 'Basic ' + Buffer.from('example:TEST-ONLY').toString('base64'))
+})
+
+test('a rejected proxy never becomes a direct connection or appears in an error', { skip: !available && 'run scripts/build-native.mjs first' }, async () => {
+  const logs = []
+  const transport = createGoTransport({
+    origin: 'http://upstream.invalid', proxy: 'socks://example:TEST-ONLY@proxy.invalid', env: {},
+    log: (_level, message) => logs.push(message),
+  })
+  await assert.rejects(transport.start(), { code: 'AGY_INVALID_PROXY', message: 'invalid HTTP proxy' })
+  await transport.close()
+  assert.equal(transport.running, false)
+  assert.doesNotMatch(logs.join(' '), /example|TEST-ONLY|proxy\.invalid/)
+})
+
+test('a spawn error does not expose environment details or credentials', async () => {
+  const transport = createGoTransport({
+    origin: 'https://upstream.invalid', env: {}, executable: 'forwarder',
+    spawnProcess: () => { throw new Error('example:TEST-ONLY@proxy.invalid') },
+  })
+  await assert.rejects(transport.start(), { message: 'Go forwarder could not start' })
+  await transport.close()
+})
+
 test('Go forwarder preserves metadata, sends no fetch headers, reuses a connection and streams', { skip: !available && 'run scripts/build-native.mjs first', timeout: 15000 }, async t => {
   const seen = []
   let release
@@ -139,6 +191,12 @@ test('the missing binary is a logged Bun fallback, and never dispatched to Go', 
   assert.equal(await response.text(), '{}')
   assert.equal(served, 1)
   assert.equal(clientHeader, 'antigravity-test')
+  for (const method of ['GET', 'HEAD']) {
+    const reply = await transport.send({ method, pathAndQuery: '/', body: Buffer.alloc(0) })
+    assert.equal(reply.status, 200)
+    assert.equal(await reply.text(), method === 'HEAD' ? '' : '{}')
+  }
+  assert.equal(served, 3)
   assert.ok(logs.some(line => line.includes('using Bun fetch')))
   await transport.close()
   server.closeAllConnections()

@@ -92,3 +92,103 @@ test('a call handed back with the re-encoded stand-in gets its own signature aga
   vault.restore(again)
   assert.equal('thoughtSignature' in again[0].parts[0], false)
 })
+
+const scope = { sessionId: 'session-one', model: 'provider/model-one' }
+const listing = (id, thoughtSignature) => ({ functionCall: call(id, 'list_dir', { path: '.' }), thoughtSignature })
+
+function restoredListing(vault, id, where = scope) {
+  const part = listing(id, RE_ENCODED)
+  vault.restore([{ parts: [part] }], where)
+  return part.thoughtSignature
+}
+
+test('the same tool call is isolated by session and model, including after a restart', () => {
+  const file = vaultFile()
+  const vault = new SignatureVault(file)
+  const otherSession = { ...scope, sessionId: 'session-two' }
+  const otherModel = { ...scope, model: 'provider/model-two' }
+  vault.hide([listing('same-id', 'first')], scope)
+  vault.hide([listing('same-id', 'second')], otherSession)
+  vault.hide([listing('same-id', 'third')], otherModel)
+  const next = new SignatureVault(file)
+  for (const id of ['same-id', undefined]) {
+    assert.equal(restoredListing(next, id), 'first')
+    assert.equal(restoredListing(next, id, otherSession), 'second')
+    assert.equal(restoredListing(next, id, otherModel), 'third')
+    assert.equal(restoredListing(next, id, { ...otherSession, model: otherModel.model }), undefined)
+  }
+  const saved = fs.readFileSync(file, 'utf8')
+  for (const field of ['same-id', scope.sessionId, scope.model, 'list_dir', 'path']) assert.ok(!saved.includes(field))
+})
+
+test('an ID must match the tool and arguments, and a different ID never falls back', () => {
+  const vault = new SignatureVault(undefined)
+  vault.hide([listing('one', 'first')], scope)
+  assert.equal(restoredListing(vault, undefined), 'first')
+  for (const id of ['two', ' ', 42]) assert.equal(restoredListing(vault, id), undefined)
+  for (const functionCall of [call('one', 'list_dir', { path: '..' }), call('one', 'other', { path: '.' })]) {
+    const part = { functionCall, thoughtSignature: PLACEHOLDER_SIGNATURE }
+    assert.deepEqual(vault.restore([{ parts: [part] }], scope), { restored: 0, dropped: 1 })
+  }
+  vault.hide([listing('two', 'second')], scope)
+  assert.equal(restoredListing(vault, 'one'), 'first')
+  assert.equal(restoredListing(vault, 'two'), 'second')
+  assert.equal(restoredListing(vault, undefined), undefined, 'neither signature can be identified without the ID')
+})
+
+test('a call without its own signature cannot inherit another one, in either order', () => {
+  for (const unsigned of [undefined, RE_ENCODED]) {
+    for (const firstSigned of [true, false]) {
+      const file = vaultFile()
+      const vault = new SignatureVault(file)
+      const parts = [listing('one', 'first'), listing('two', unsigned)]
+      if (!firstSigned) parts.reverse()
+      for (const part of parts) vault.hide([part], scope)
+      const next = new SignatureVault(file)
+      assert.equal(restoredListing(next, 'one'), 'first')
+      assert.equal(restoredListing(next, 'two'), undefined)
+      assert.equal(restoredListing(next, undefined), undefined)
+    }
+  }
+})
+
+test('a reused ID or a repeated anonymous call with conflicting signatures is ambiguous', () => {
+  for (const id of ['reused', undefined]) {
+    for (const later of [undefined, 'second']) {
+      const vault = new SignatureVault(undefined)
+      vault.hide([listing(id, 'first')], scope)
+      vault.hide([listing(id, later)], scope)
+      assert.equal(restoredListing(vault, id), undefined)
+      assert.equal(restoredListing(vault, undefined), undefined)
+    }
+  }
+})
+
+test('an incomplete scope and signatures from the old global vault are never reused', () => {
+  const file = vaultFile()
+  fs.writeFileSync(file, JSON.stringify({ v: 1, entries: [['id one', 'legacy', Date.now()]] }))
+  const vault = new SignatureVault(file)
+  assert.equal(restoredListing(vault, 'one'), undefined)
+  for (const where of [{ model: scope.model }, { sessionId: scope.sessionId }, { ...scope, sessionId: '' }]) {
+    const part = listing('one', 'unknown')
+    assert.equal(vault.hide([part], where), 0)
+    assert.equal(part.thoughtSignature, PLACEHOLDER_SIGNATURE)
+    assert.equal(restoredListing(vault, 'one', where), undefined)
+  }
+})
+
+test('the vault expires signatures on load and while serving histories without new calls', () => {
+  const file = vaultFile()
+  const vault = new SignatureVault(file)
+  vault.hide([listing('one', 'expired-in-memory')], scope)
+  for (const entry of vault.entries.values()) entry.at -= 31 * DAY
+  assert.equal(restoredListing(vault, 'one'), undefined)
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).entries, [])
+  vault.hide([listing('one', 'expired-on-disk')], scope)
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
+  for (const entry of saved.entries) entry[2] -= 31 * DAY
+  fs.writeFileSync(file, JSON.stringify(saved))
+  const next = new SignatureVault(file)
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).entries, [])
+  assert.equal(restoredListing(next, undefined), undefined)
+})

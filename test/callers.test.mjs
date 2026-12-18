@@ -1,12 +1,12 @@
 // Who may use the endpoint: Antigravity's language server and agy on this computer,
 // and no web page. Each case goes through a real endpoint between stand-ins for
-// Google's Cloud Code and magpie's gateway, and uses nothing but createProxy, so the
-// file runs as it is against any version from 0.1.8 on.
+// Google's Cloud Code and magpie's gateway. Only synthetic headers are used.
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
+import { createGoogleTransport } from '../lib/google-transport.mjs'
 import { createProxy } from '../lib/proxy.mjs'
 import { tempDir } from './tempdir.mjs'
 
@@ -69,7 +69,7 @@ before(async () => {
     enabled: true, gatewayUrl: magpieUrl, gatewayKey: 'mg-SECRETKEY',
     models: [{ id: 'acme/model-a', name: 'Model A', context: 200000, output: 8192, efforts: [] }],
   }))
-  proxy = createProxy({ stateFile, dataDir: path.join(dir, 'data'), options: { upstream: googleUrl }, log: (level, message) => lines.push(`${level} ${message}`) })
+  proxy = createProxy({ stateFile, dataDir: path.join(dir, 'data'), googleTransport: createGoogleTransport({ origin: googleUrl }), log: (level, message) => lines.push(`${level} ${message}`) })
   port = (await proxy.listen(0)).port
 })
 
@@ -95,7 +95,7 @@ test("agy's own requests are served: a magpie turn by magpie, the rest by Google
   const turn = await send(GENERATE, AGY(), TURN)
   assert.equal(turn.status, 200)
   assert.match(turn.text, /the answer/)
-  assert.equal(magpie.at(-1).auth, 'Bearer mg-SECRETKEY')
+  assert.equal(magpie.at(-1).auth, undefined, 'neither the Google token nor the old local key goes to the gateway')
   const poll = await send('/v1internal:loadCodeAssist', AGY(), '{}')
   assert.equal(poll.status, 200)
   assert.equal(google.at(-1).path, '/v1internal:loadCodeAssist')
@@ -139,7 +139,9 @@ test('a generation sent as text/plain, as a form or with no type is refused', as
   await refused(GENERATE, untyped)
 })
 
-test('a refusal is logged once for each kind of caller, not for each request', async () => {
-  for (let i = 0; i < 3; i++) await send(GENERATE, { ...AGY(), origin: 'https://again.example' }, TURN)
-  assert.equal(lines.filter(line => line.includes('https://again.example')).length, 1, lines.join('\n'))
+test('a refusal logs the offending header once and omits its value', async () => {
+  const before = lines.length
+  for (let i = 0; i < 3; i++) await refused(GENERATE, { ...AGY(), origin: 'https://again.example/private-' + i })
+  assert.equal(lines.slice(before).filter(line => line.includes('refused a request with Origin')).length, 1)
+  assert.doesNotMatch(lines.join('\n'), /again\.example|GOOGLE-TOKEN|mg-SECRETKEY/)
 })

@@ -80,7 +80,7 @@ test('the row switched on starts the endpoint and the block; switched off takes 
   const env = { ...homeEnv(home), AGY_NATIVE_STATE: state, AGY_NATIVE_DATA: data }
   const logs = []
   const supervisor = startSupervisor({
-    options: { port, upstream: 'http://127.0.0.1:9' }, env, home, loginShell: '/bin/zsh', platform: 'darwin',
+    options: { port, upstream: 'http://127.0.0.1:9', backupProfiles: true }, env, home, loginShell: '/bin/zsh', platform: 'darwin',
     execPath: process.execPath, checkEvery: 200, log: (level, message) => logs.push(`${level} ${message}`),
   })
   t.after(() => {
@@ -136,7 +136,8 @@ test('options changed: the endpoint hands over to a new one instead of being sto
     const now = await health(port)
     return now && now.pid !== first.pid && now
   }, 15000)
-  assert.match(next.optionsKey, /"maxEntries":50/)
+  assert.match(next.optionsKey, /^[0-9a-f]{64}$/)
+  assert.notEqual(next.optionsKey, first.optionsKey)
   assert.ok(logs.some(line => line.includes('updating the endpoint') && line.includes('options changed')), logs.join('\n'))
   assert.ok(!logs.some(line => line.includes('restarting the endpoint')), logs.join('\n'))
 })
@@ -168,7 +169,7 @@ test('on Windows the row switched on sets CLOUD_CODE_URL in the user’s environ
   assert.ok(await health(port), 'set once the endpoint answers')
   assert.equal(startedBy.calls.length, 1, 'started outside magpie’s job')
   assert.equal(startedBy.calls[0].file, process.execPath)
-  assert.match(startedBy.calls[0].args[0], /daemon\.mjs$/)
+  assert.match(startedBy.calls[0].args.at(-1), /daemon\.mjs$/)
   assert.equal(startedBy.calls[0].env.AGY_NATIVE_STATE, state)
   assert.equal(startedBy.calls[0].cwd, data)
   assert.ok(logs.some(line => line.includes("outside magpie's job")), logs.join('\n'))
@@ -265,4 +266,148 @@ test('on Windows, an endpoint WMI can’t start is started in magpie’s job as 
   assert.ok(await health(port))
   assert.ok(logs.some(line => line.startsWith('warn ') && line.includes('Win32_Process.Create returned 2')), logs.join('\n'))
   assert.ok(logs.some(line => line.startsWith('info started the magpie-agy-native endpoint (pid ')), logs.join('\n'))
+})
+
+// Instrument only the isolated home's files. Fail on reads as well as writes,
+// including cleanup checks on profiles where the plugin never added anything.
+test('manual mode leaves every profile and app setting alone, including when the row goes off', async t => {
+  const home = tempDir('agy-native-manual-')
+  const state = path.join(home, 'state.json')
+  const data = path.join(home, 'data')
+  const env = { ...homeEnv(home), AGY_NATIVE_STATE: state, AGY_NATIVE_DATA: data }
+  const port = await freePort()
+  const file = path.join(home, '.zshrc')
+  const original = '# >>> magpie agy-native >>>\nold entry\n# <<< magpie agy-native <<<\n'
+  fs.writeFileSync(file, original)
+  fs.writeFileSync(state, JSON.stringify({ enabled: true, gatewayUrl: 'http://127.0.0.1:9', models: [] }))
+  const ops = []
+  const restore = []
+  for (const key of ['readFileSync', 'writeFileSync', 'statSync', 'accessSync', 'realpathSync']) {
+    const fn = fs[key]
+    fs[key] = function (name, ...args) {
+      const rel = typeof name === 'string' ? path.relative(home, name) : ''
+      if (/^\.(zsh|profile|bash|gemini|antigravity|config)/.test(rel)) ops.push([key, rel])
+      return fn.call(this, name, ...args)
+    }
+    restore.push(() => { fs[key] = fn })
+  }
+  let supervisor
+  try {
+    supervisor = startSupervisor({ options: { port, shell: 'off' }, env, home, platform: 'darwin', checkEvery: 100 })
+    await waitFor(() => health(port))
+    fs.writeFileSync(state, '{}')
+    await supervisor.ensure()
+    await waitFor(async () => (await health(port))?.connected === false)
+  } finally {
+    supervisor?.stop()
+    stopDaemon(data)
+    for (const reset of restore) reset()
+  }
+  assert.deepEqual(ops, [])
+  assert.equal(fs.readFileSync(file, 'utf8'), original)
+  assert.ok(!fs.existsSync(path.join(data, 'backups')))
+  assert.ok(!fs.existsSync(path.join(data, 'profiles.json')))
+})
+
+test('automatic mode manages only its own profiles, copies no contents and notices edits', async t => {
+  const home = tempDir('agy-native-auto-')
+  const state = path.join(home, 'state.json')
+  const data = path.join(home, 'data')
+  const port = await freePort()
+  const file = path.join(home, '.zshrc')
+  const keep = path.join(home, '.profile')
+  const original = '# MY-PRIVATE-PROFILE\n'
+  const unrelated = '# >>> magpie agy-native >>>\nunrelated\n# <<< magpie agy-native <<<\n'
+  fs.writeFileSync(file, original)
+  fs.writeFileSync(keep, unrelated)
+  fs.writeFileSync(state, '{}')
+  const supervisor = startSupervisor({
+    options: { port }, env: { ...homeEnv(home), AGY_NATIVE_STATE: state, AGY_NATIVE_DATA: data },
+    home, loginShell: '/bin/zsh', platform: 'darwin', checkEvery: 100,
+  })
+  t.after(() => { supervisor.stop(); stopDaemon(data) })
+  assert.equal(fs.readFileSync(keep, 'utf8'), unrelated)
+  assert.ok(!fs.existsSync(path.join(data, 'profiles.json')), 'no profiles to track on a fresh installation')
+  fs.writeFileSync(state, JSON.stringify({ gatewayUrl: 'http://127.0.0.1:9' }))
+  await waitFor(() => health(port))
+  const block = () => fs.readFileSync(file, 'utf8').includes('export CLOUD_CODE_URL=')
+  await waitFor(block)
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(data, 'profiles.json'), 'utf8')), ['.zshrc'])
+  fs.writeFileSync(file, original + '# edited\n')
+  await waitFor(block)
+  fs.writeFileSync(state, '{}')
+  await waitFor(() => !block())
+  assert.equal(fs.readFileSync(file, 'utf8'), original + '# edited\n')
+  assert.equal(fs.readFileSync(keep, 'utf8'), unrelated)
+  assert.ok(!fs.existsSync(path.join(data, 'backups')))
+})
+
+test('a proxy-only change triggers a handover without publishing or saving its credentials', async t => {
+  const home = tempDir('agy-native-proxy-options-')
+  const state = path.join(home, 'state.json')
+  const data = path.join(home, 'data')
+  const port = await freePort()
+  fs.mkdirSync(data)
+  fs.writeFileSync(path.join(data, 'options.json'), JSON.stringify({ proxy: 'http://legacy:OLD-TEST@localhost:3128' }))
+  fs.writeFileSync(path.join(data, '.env'), 'AGY_NATIVE_PORT=1\n')
+  fs.writeFileSync(state, JSON.stringify({ gatewayUrl: 'http://127.0.0.1:9' }))
+  const env = { ...homeEnv(home), AGY_NATIVE_STATE: state, AGY_NATIVE_DATA: data }
+  const logs = []
+  const start = pass => startSupervisor({
+    options: { shell: 'off', port, proxy: 'http://synthetic:' + pass + '@proxy.invalid:1234' },
+    env, home, platform: 'darwin', checkEvery: 200, log: (_, msg) => logs.push(msg),
+  })
+  let supervisor = start('FIRST-TEST')
+  t.after(() => { supervisor.stop(); stopDaemon(data) })
+  const first = await waitFor(() => health(port))
+  supervisor.stop()
+  supervisor = start('SECOND-TEST')
+  const next = await waitFor(async () => {
+    const now = await health(port)
+    return now && now.pid !== first.pid && now
+  }, 15000)
+  assert.notEqual(first.optionsKey, next.optionsKey)
+  await waitFor(async () => (await health(port))?.lastSupervisor > next.lastSupervisor)
+  assert.equal((await health(port)).leaving, false, 'the new proxy settings agree')
+  for (const value of [JSON.stringify([first, next, logs]), fs.readFileSync(path.join(data, 'options.json'), 'utf8'),
+    fs.readFileSync(path.join(data, 'daemon.log'), 'utf8')]) {
+    assert.doesNotMatch(value, /FIRST-TEST|SECOND-TEST|OLD-TEST|synthetic|proxy\.invalid/)
+  }
+})
+
+test('an old automatic installation checks for leftover blocks once, even if the row is off', async () => {
+  const home = tempDir('agy-native-upgrade-')
+  const data = path.join(home, 'data')
+  const file = path.join(home, '.bashrc')
+  const port = await freePort()
+  fs.mkdirSync(data)
+  fs.writeFileSync(path.join(data, 'options.json'), JSON.stringify({ port, shell: 'all' }))
+  const block = '# user\n\n# >>> magpie agy-native >>>\nold entry\n# <<< magpie agy-native <<<\n'
+  fs.writeFileSync(file, block)
+  const env = { ...homeEnv(home), AGY_NATIVE_STATE: path.join(home, 'state.json'), AGY_NATIVE_DATA: data }
+  const start = () => startSupervisor({ options: { port }, env, home, platform: 'darwin' })
+  let supervisor = start()
+  try {
+    await supervisor.ensure()
+    assert.equal(fs.readFileSync(file, 'utf8'), '# user\n')
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(data, 'profiles.json'), 'utf8')), [])
+    supervisor.stop()
+    fs.writeFileSync(file, block)
+    supervisor = start()
+    await supervisor.ensure()
+    assert.equal(fs.readFileSync(file, 'utf8'), block, 'do not repeat a full profile check')
+  } finally { supervisor.stop() }
+})
+
+test('manual mode leaves the Windows variable untouched even on a disabled row', async () => {
+  const home = tempDir('agy-native-manual-windows-')
+  const port = await freePort()
+  const env = { ...homeEnv(home), AGY_NATIVE_STATE: path.join(home, 'state.json'), AGY_NATIVE_DATA: path.join(home, 'data') }
+  const calls = []
+  const winenv = { read: async () => calls.push('read'), write: async () => calls.push('write') }
+  const supervisor = startSupervisor({ options: { port, shell: 'off' }, env, home, platform: 'win32', winenv })
+  try {
+    await supervisor.ensure()
+    assert.deepEqual(calls, [])
+  } finally { supervisor.stop() }
 })

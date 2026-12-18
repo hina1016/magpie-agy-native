@@ -1,6 +1,6 @@
 {
   "name": "magpie-agy-native",
-  "version": "0.1.15",
+  "version": "0.1.17",
   "description": "magpie plugin: magpie's models in Antigravity's own model list (desktop app and agy CLI), beside Google's, with Google's sign-in kept",
   "type": "module",
   "main": "./index.mjs",
@@ -43,8 +43,11 @@
     "options": {
       "port": 47390,
       "shell": "all",
+      "backupProfiles": false,
       "maxEntries": 120,
       "orchestrator": "both",
+      "teamwork": "native",
+      "apiProvider": "API_PROVIDER_OPENAI_RESPONSES_VERTEX",
       "upstream": "https://daily-cloudcode-pa.googleapis.com",
       "proxy": ""
     }
